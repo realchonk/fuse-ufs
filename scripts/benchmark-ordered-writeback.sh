@@ -46,7 +46,7 @@ MIB=${MIB:-2048}
 REPEATS=${REPEATS:-1}
 TRACE=${TRACE:-0}
 WRITEBACK_MIB=${WRITEBACK_MIB:-32}
-[[ $WRITEBACK_MIB =~ ^[0-9]+$ ]] && (( WRITEBACK_MIB <= 128 ))
+[[ $WRITEBACK_MIB =~ ^[0-9]+$ ]] && (( WRITEBACK_MIB <= 512 ))
 [[ $MIB =~ ^[1-9][0-9]*$ && $REPEATS =~ ^[1-9][0-9]*$ && $TRACE =~ ^[01]$ ]]
 if (( CLONES || SINGLE )) && [[ $REPEATS != 1 ]]; then echo "Use fresh clones for every repeat." >&2; exit 2; fi
 for cmd in dd sha256sum findmnt mountpoint umount python3; do command -v "$cmd" >/dev/null; done

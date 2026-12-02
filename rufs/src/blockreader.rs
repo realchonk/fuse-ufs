@@ -3,6 +3,12 @@ use std::{
 	fs::File,
 	io::{self, BufRead, Read, Result as IoResult, Seek, SeekFrom, Write},
 	path::Path,
+	sync::{
+		atomic::{AtomicBool, Ordering},
+		Arc,
+	},
+	thread::JoinHandle,
+	time::Instant,
 };
 
 pub trait Backend: Read + Write + Seek {}
@@ -25,6 +31,73 @@ struct WriteEpoch {
 	publish:    BTreeMap<u64, Vec<u8>>,
 }
 
+// Exactly one immutable epoch may be in flight. Keeping its pages until
+// join lets foreground reads see committed-in-memory data even while the
+// worker is partway through a physical write. The worker owns no cursor
+// or mutable filesystem state.
+struct InFlight {
+	epoch:      Arc<WriteEpoch>,
+	generation: u64,
+	success:    Arc<AtomicBool>,
+	handle:     Option<JoinHandle<IoResult<()>>>,
+}
+
+impl InFlight {
+	fn failed(&self) -> bool {
+		self.handle.as_ref().is_some_and(|h| h.is_finished()) &&
+			!self.success.load(Ordering::Acquire)
+	}
+
+	fn join(&mut self) -> IoResult<()> {
+		self.handle
+			.take()
+			.expect("in-flight worker already joined")
+			.join()
+			.map_err(|_| io::Error::other("ordered writeback worker panicked"))?
+	}
+}
+
+impl Drop for InFlight {
+	fn drop(&mut self) {
+		// Never detach a device writer, including on an aborted mount.
+		// An uncommitted foreground epoch is discarded, not published.
+		if let Some(handle) = self.handle.take() {
+			let _ = handle.join();
+		}
+	}
+}
+
+#[cfg(unix)]
+fn write_epoch_file(file: &File, epoch: &WriteEpoch) -> IoResult<()> {
+	use std::os::unix::fs::FileExt;
+
+	fn write_pages(file: &File, pages: &BTreeMap<u64, Vec<u8>>) -> IoResult<()> {
+		let mut run = Vec::with_capacity(1024 * 1024);
+		let mut start = 0;
+		for (&pos, page) in pages {
+			if !run.is_empty() && (pos != start + run.len() as u64 || run.len() >= 1024 * 1024) {
+				file.write_all_at(&run, start).map_err(backend_err)?;
+				run.clear();
+			}
+			if run.is_empty() {
+				start = pos;
+			}
+			run.extend_from_slice(page);
+		}
+		if !run.is_empty() {
+			file.write_all_at(&run, start).map_err(backend_err)?;
+		}
+		Ok(())
+	}
+
+	// Positioned writes on the cloned descriptor never move the foreground
+	// seek cursor. The two fences are deliberately not combined.
+	write_pages(file, &epoch.prepare)?;
+	file.sync_data().map_err(backend_err)?;
+	write_pages(file, &epoch.publish)?;
+	file.sync_data().map_err(backend_err)
+}
+
 /// Block-level Abstraction Layer.
 ///
 /// `BlockReader` maps random access reads and writes onto block operations.
@@ -44,6 +117,11 @@ pub struct BlockReader<T: Backend> {
 	// Only a successful durability fence advances this generation.
 	durable_epoch:   std::cell::Cell<u64>,
 	staged:          Option<WriteEpoch>,
+	// The active overlay remains present (possibly empty) until the
+	// worker is joined, so no write-through path can bypass it.
+	inflight:        Option<InFlight>,
+	#[cfg(unix)]
+	async_file:      Option<Arc<File>>,
 	writeback_limit: usize,
 	// File-backed images require a real durability fence; memory fixtures
 	// have no volatile device cache.
@@ -66,6 +144,17 @@ impl BlockReader<File> {
 		Ok(reader)
 	}
 
+	/// Enable the experimental positional-I/O writer for file-backed images.
+	/// Only Unix has the cursor-independent FileExt contract used here.
+	#[cfg(unix)]
+	pub(crate) fn enable_async_writeback(&mut self) -> IoResult<()> {
+		if !self.rw || self.staged.is_some() || self.inflight.is_some() {
+			return Err(io::Error::from_raw_os_error(libc::EINVAL));
+		}
+		self.async_file = Some(Arc::new(self.inner.try_clone().map_err(backend_err)?));
+		Ok(())
+	}
+
 	/// Flush the underlying device, not just the userspace block buffer.
 	pub fn sync_all(&self) -> IoResult<()> {
 		self.sync_file(false)
@@ -78,7 +167,7 @@ impl BlockReader<File> {
 
 	fn sync_file(&self, data_only: bool) -> IoResult<()> {
 		self.check_write_state()?;
-		if self.staged.is_some() {
+		if self.staged.is_some() || self.inflight.is_some() {
 			return Err(io::Error::other("uncommitted allocation epoch"));
 		}
 		if self.dirty {
@@ -111,13 +200,16 @@ impl<T: Backend> BlockReader<T> {
 			write_epoch: 0,
 			durable_epoch: std::cell::Cell::new(0),
 			staged: None,
+			inflight: None,
+			#[cfg(unix)]
+			async_file: None,
 			writeback_limit: 0,
 			fence: None,
 		}
 	}
 
 	fn check_write_state(&self) -> IoResult<()> {
-		if self.write_failed {
+		if self.write_failed || self.inflight.as_ref().is_some_and(InFlight::failed) {
 			return Err(io::Error::other(
 				"filesystem backend write failed; remount required",
 			));
@@ -129,7 +221,7 @@ impl<T: Backend> BlockReader<T> {
 	/// dependent metadata. No pending userspace writes may exist here.
 	pub(crate) fn ordering_barrier(&self) -> IoResult<()> {
 		self.check_write_state()?;
-		if self.staged.is_some() {
+		if self.staged.is_some() || self.inflight.is_some() {
 			return Err(io::Error::other(
 				"ordering barrier inside an allocation epoch",
 			));
@@ -148,7 +240,7 @@ impl<T: Backend> BlockReader<T> {
 
 	/// Configure the soft memory ceiling for the opt-in append fast path.
 	pub(crate) fn set_writeback_limit(&mut self, bytes: usize) {
-		assert!(self.staged.is_none());
+		assert!(self.staged.is_none() && self.inflight.is_none());
 		self.writeback_limit = bytes;
 	}
 
@@ -157,7 +249,7 @@ impl<T: Backend> BlockReader<T> {
 	}
 
 	pub(crate) fn has_staged_writes(&self) -> bool {
-		self.staged.is_some()
+		self.staged.is_some() || self.inflight.is_some()
 	}
 
 	pub(crate) fn staged_bytes(&self) -> usize {
@@ -211,7 +303,15 @@ impl<T: Backend> BlockReader<T> {
 			.publish
 			.get(&start)
 			.or_else(|| epoch.prepare.get(&start))
-		{
+			.or_else(|| {
+				self.inflight.as_ref().and_then(|flight| {
+					flight
+						.epoch
+						.publish
+						.get(&start)
+						.or_else(|| flight.epoch.prepare.get(&start))
+				})
+			}) {
 			self.block.copy_from_slice(page);
 		} else {
 			self.inner
@@ -287,9 +387,106 @@ impl<T: Backend> BlockReader<T> {
 		Ok(())
 	}
 
+	/// Join the preceding epoch before issuing another physical writer or
+	/// a conflicting synchronous operation. Never credit the active epoch
+	/// as durable: it may have advanced the generation while I/O ran.
+	pub(crate) fn wait_inflight(&mut self, reason: &str) -> IoResult<()> {
+		let Some(mut flight) = self.inflight.take() else {
+			return self.check_write_state();
+		};
+		let start = Instant::now();
+		let result = flight.join();
+		log::info!(
+			"writeback_wait reason={reason} elapsed_ms={} success={}",
+			start.elapsed().as_millis(),
+			result.is_ok()
+		);
+		if result.is_ok() {
+			self.durable_epoch.set(flight.generation);
+		} else {
+			self.write_failed = true;
+		}
+		result?;
+		self.check_write_state()
+	}
+
+	/// Start a threshold commit, or report that this backend uses the
+	/// synchronous path. At most one frozen and one active epoch exist.
+	pub(crate) fn submit_staged(&mut self) -> IoResult<bool> {
+		#[cfg(unix)]
+		if let Some(file) = self.async_file.clone() {
+			self.start_async_commit(move |epoch| write_epoch_file(&file, epoch))?;
+			return Ok(true);
+		}
+		Ok(false)
+	}
+
+	#[cfg(unix)]
+	fn start_async_commit(
+		&mut self,
+		write: impl FnOnce(&WriteEpoch) -> IoResult<()> + Send + 'static,
+	) -> IoResult<()> {
+		// Backpressure: never let a third epoch accumulate or allow
+		// publication from epoch N+1 before both fences of epoch N.
+		self.wait_inflight("threshold")?;
+		self.check_write_state()?;
+		if self.dirty {
+			return Err(io::Error::other(
+				"unsaved filesystem block at async submission",
+			));
+		}
+		let bytes = self.staged_bytes();
+		if bytes == 0 {
+			return Ok(());
+		}
+		let epoch = self.staged.take().expect("nonempty allocation epoch");
+		let pos = epoch.pos;
+		let epoch = Arc::new(epoch);
+		let worker_epoch = Arc::clone(&epoch);
+		let success = Arc::new(AtomicBool::new(false));
+		let worker_success = Arc::clone(&success);
+		let limit = self.writeback_limit;
+		let handle = std::thread::Builder::new()
+			.name("ufs-writeback".into())
+			.spawn(move || {
+				let start = Instant::now();
+				let result = write(&worker_epoch);
+				worker_success.store(result.is_ok(), Ordering::Release);
+				log::info!(
+					"writeback_commit reason=threshold bytes={bytes} limit={limit} elapsed_ms={} success={}",
+					start.elapsed().as_millis(), result.is_ok()
+				);
+				result
+			});
+		let handle = match handle {
+			Ok(handle) => handle,
+			Err(e) => {
+				// No retry or publication after a failed submission.
+				self.write_failed = true;
+				return Err(e);
+			}
+		};
+		self.inflight = Some(InFlight {
+			epoch,
+			generation: self.write_epoch,
+			success,
+			handle: Some(handle),
+		});
+		// Preserve the logical cursor but reset the phase maps. Reads and
+		// partial-page writes now prefer active > frozen > backing.
+		self.staged = Some(WriteEpoch {
+			pos,
+			..Default::default()
+		});
+		self.cached_start = None;
+		self.idx = self.block.len();
+		Ok(())
+	}
+
 	/// Durably commit prerequisites first, then references. A failure
 	/// permanently poisons this backend; no later retry may publish pages.
 	pub(crate) fn commit_staged(&mut self) -> IoResult<()> {
+		self.wait_inflight("drain")?;
 		self.check_write_state()?;
 		let Some(epoch) = self.staged.take() else {
 			return Ok(());
@@ -322,6 +519,7 @@ impl<T: Backend> BlockReader<T> {
 		Ok(self.rw &&
 			(self.dirty ||
 				self.staged.is_some() ||
+				self.inflight.is_some() ||
 				self.write_epoch != self.durable_epoch.get()))
 	}
 
@@ -926,6 +1124,97 @@ mod t {
 		assert_eq!(br.inner.data.get_ref()[1027], 9);
 		assert_eq!(br.inner.data.get_ref()[11], 0xa5);
 		assert!(!br.has_staged_writes());
+	}
+
+	#[cfg(unix)]
+	#[test]
+	fn async_epochs_overlay_and_preserve_cursor_and_generation() {
+		let mut br = harness(true);
+		let bs = br.blksize();
+		br.set_writeback_limit(bs * 2);
+		br.enable_async_writeback().unwrap();
+		br.stage_prepare().unwrap();
+		br.write_aligned_at(bs as u64, &vec![1; bs]).unwrap();
+		br.stage_publish();
+		br.seek(SeekFrom::Start(0)).unwrap();
+		br.write_all(&[2; 8]).unwrap();
+		let generation = br.write_epoch();
+		let file = br.inner.try_clone().unwrap();
+		let (release, gate) = std::sync::mpsc::channel();
+		// The gate makes the overlap deterministic; no timing assumptions.
+		br.start_async_commit(move |epoch| {
+			gate.recv().map_err(io::Error::other)?;
+			write_epoch_file(&file, epoch)
+		})
+		.unwrap();
+		assert!(br.inflight.is_some());
+		assert_eq!(br.staged_bytes(), 0);
+		assert_eq!(br.stream_position().unwrap(), 8);
+		let mut out = vec![0; bs];
+		br.read_aligned_at(bs as u64, &mut out).unwrap();
+		assert_eq!(out, vec![1; bs]);
+		let mut pointer = [0; 8];
+		br.read_pointer_at(0, &mut pointer).unwrap();
+		assert_eq!(pointer, [2; 8]);
+		br.stage_prepare().unwrap();
+		br.write_aligned_at(2 * bs as u64, &vec![3; bs]).unwrap();
+		br.stage_publish();
+		// Partial page update must start from the frozen publication page.
+		br.seek(SeekFrom::Start(8)).unwrap();
+		br.write_all(&[4; 8]).unwrap();
+		br.read_pointer_at(0, &mut pointer).unwrap();
+		assert_eq!(pointer, [2; 8]);
+		br.read_pointer_at(8, &mut pointer).unwrap();
+		assert_eq!(pointer, [4; 8]);
+		release.send(()).unwrap();
+		br.wait_inflight("test").unwrap();
+		assert_eq!(br.durable_epoch.get(), generation);
+		assert!(br.needs_sync().unwrap());
+		br.submit_staged().unwrap();
+		br.commit_staged().unwrap();
+		assert!(!br.needs_sync().unwrap());
+		assert!(!br.has_staged_writes());
+		br.read_aligned_at(0, &mut out).unwrap();
+		assert_eq!(
+			&out[..16],
+			&[2, 2, 2, 2, 2, 2, 2, 2, 4, 4, 4, 4, 4, 4, 4, 4]
+		);
+		br.read_aligned_at(2 * bs as u64, &mut out).unwrap();
+		assert_eq!(out, vec![3; bs]);
+	}
+
+	#[cfg(unix)]
+	#[test]
+	fn async_failure_never_publishes_successor() {
+		use std::os::unix::fs::FileExt;
+		let mut br = harness(true);
+		let bs = br.blksize();
+		br.enable_async_writeback().unwrap();
+		br.stage_prepare().unwrap();
+		br.write_aligned_at(bs as u64, &vec![1; bs]).unwrap();
+		br.stage_publish();
+		br.seek(SeekFrom::Start(0)).unwrap();
+		br.write_all(&[2; 8]).unwrap();
+		let (release, gate) = std::sync::mpsc::channel();
+		br.start_async_commit(move |_| {
+			gate.recv().map_err(io::Error::other)?;
+			Err(io::Error::other(
+				"injected worker failure before publication",
+			))
+		})
+		.unwrap();
+		br.stage_prepare().unwrap();
+		br.write_aligned_at(2 * bs as u64, &vec![3; bs]).unwrap();
+		br.stage_publish();
+		br.seek(SeekFrom::Start(8)).unwrap();
+		br.write_all(&[4; 8]).unwrap();
+		release.send(()).unwrap();
+		assert!(br.submit_staged().is_err());
+		assert!(br.commit_staged().is_err());
+		assert!(br.needs_sync().is_err());
+		let mut out = vec![9; 3 * bs];
+		br.inner.read_exact_at(&mut out, 0).unwrap();
+		assert!(out.iter().all(|&v| v == 0));
 	}
 
 	#[test]

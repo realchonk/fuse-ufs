@@ -30,7 +30,29 @@ dirty. A crash during publication can still cause leaks or accounting
 discrepancies requiring native recovery. No transactional atomicity or
 Sony allocation-table updates are claimed.
 
-The page-byte threshold is soft (one request of at most 32 filesystem
+On Unix, the CLI now defaults to pipelined threshold commits. A single
+background writer owns an immutable epoch and uses positioned writes on
+a cloned file descriptor; the foreground prepares the next epoch.
+Reads resolve active pages first, then frozen pages, then backing storage.
+No write-through mutation is permitted until both epochs are drained.
+The preceding worker must finish both fences before a successor is
+submitted. If the worker fails, panics, or cannot start, publication of
+later epochs stops and the filesystem remains dirty. Dropping the
+backend joins the writer rather than detaching it. This is asynchronous
+preparation/commit overlap, not parallel disk commits or a journal.
+
+Use `--sync-writeback` with the same `--writeback-mib` for a controlled
+comparison to the previous synchronous epoch implementation. Library
+callers retain synchronous commits unless they call
+`enable_async_writeback()` before starting the write session.
+At most two epochs are resident (approximately 256 MiB total at the
+default, plus bounded overshoot, page maps and a coalescing buffer).
+Explicit limits up to 512 MiB per epoch are supported (approximately
+1 GiB of buffered pages at the maximum). The default remains 128 MiB.
+The byte limit includes metadata, and indirect-leaf transitions still
+force a drain, so a 512 MiB limit need not contain 512 MiB of file data.
+
+The per-epoch page-byte threshold is soft (one request of at most 32 filesystem
 blocks plus associated metadata may overshoot; the coalescing buffer is
 bounded to approximately 1 MiB). Other mutations and fallback writes
 commit first. Sync, close/flush, synchronous writes and clean unmount
@@ -55,4 +77,8 @@ commit logs `writeback_commit reason=... bytes=... limit=... elapsed_ms=...
  success=...` (bytes include both prerequisite and publication pages).
 The reasons distinguish threshold, append fallback, namespace/inode
 mutation, atime update, unlinked inode reclamation, close, explicit sync
-and unmount. This does not count every synchronous fallback barrier.
+and unmount. Threshold commit times measure worker execution, not
+foreground stall. Separate `writeback_wait reason=... elapsed_ms=...
+success=...` entries measure time spent joining a worker at backpressure
+and drain points. The two timings can overlap; do not add them as serial
+phase durations. This does not count every synchronous fallback barrier.
