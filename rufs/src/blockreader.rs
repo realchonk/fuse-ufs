@@ -36,10 +36,10 @@ struct WriteEpoch {
 // worker is partway through a physical write. The worker owns no cursor
 // or mutable filesystem state.
 struct InFlight {
-	epoch: Arc<WriteEpoch>,
+	epoch:      Arc<WriteEpoch>,
 	generation: u64,
-	success: Arc<AtomicBool>,
-	handle: Option<JoinHandle<IoResult<()>>>,
+	success:    Arc<AtomicBool>,
+	handle:     Option<JoinHandle<IoResult<()>>>,
 }
 
 impl InFlight {
@@ -119,9 +119,9 @@ pub struct BlockReader<T: Backend> {
 	staged:          Option<WriteEpoch>,
 	// The active overlay remains present (possibly empty) until the
 	// worker is joined, so no write-through path can bypass it.
-	inflight: Option<InFlight>,
+	inflight:        Option<InFlight>,
 	#[cfg(unix)]
-	async_file: Option<Arc<File>>,
+	async_file:      Option<Arc<File>>,
 	writeback_limit: usize,
 	// File-backed images require a real durability fence; memory fixtures
 	// have no volatile device cache.
@@ -305,10 +305,13 @@ impl<T: Backend> BlockReader<T> {
 			.or_else(|| epoch.prepare.get(&start))
 			.or_else(|| {
 				self.inflight.as_ref().and_then(|flight| {
-					flight.epoch.publish.get(&start).or_else(|| flight.epoch.prepare.get(&start))
+					flight
+						.epoch
+						.publish
+						.get(&start)
+						.or_else(|| flight.epoch.prepare.get(&start))
 				})
-			})
-		{
+			}) {
 			self.block.copy_from_slice(page);
 		} else {
 			self.inner
@@ -428,7 +431,9 @@ impl<T: Backend> BlockReader<T> {
 		self.wait_inflight("threshold")?;
 		self.check_write_state()?;
 		if self.dirty {
-			return Err(io::Error::other("unsaved filesystem block at async submission"));
+			return Err(io::Error::other(
+				"unsaved filesystem block at async submission",
+			));
 		}
 		let bytes = self.staged_bytes();
 		if bytes == 0 {
@@ -1140,7 +1145,8 @@ mod t {
 		br.start_async_commit(move |epoch| {
 			gate.recv().map_err(io::Error::other)?;
 			write_epoch_file(&file, epoch)
-		}).unwrap();
+		})
+		.unwrap();
 		assert!(br.inflight.is_some());
 		assert_eq!(br.staged_bytes(), 0);
 		assert_eq!(br.stream_position().unwrap(), 8);
@@ -1169,7 +1175,10 @@ mod t {
 		assert!(!br.needs_sync().unwrap());
 		assert!(!br.has_staged_writes());
 		br.read_aligned_at(0, &mut out).unwrap();
-		assert_eq!(&out[..16], &[2,2,2,2,2,2,2,2,4,4,4,4,4,4,4,4]);
+		assert_eq!(
+			&out[..16],
+			&[2, 2, 2, 2, 2, 2, 2, 2, 4, 4, 4, 4, 4, 4, 4, 4]
+		);
 		br.read_aligned_at(2 * bs as u64, &mut out).unwrap();
 		assert_eq!(out, vec![3; bs]);
 	}
@@ -1189,8 +1198,11 @@ mod t {
 		let (release, gate) = std::sync::mpsc::channel();
 		br.start_async_commit(move |_| {
 			gate.recv().map_err(io::Error::other)?;
-			Err(io::Error::other("injected worker failure before publication"))
-		}).unwrap();
+			Err(io::Error::other(
+				"injected worker failure before publication",
+			))
+		})
+		.unwrap();
 		br.stage_prepare().unwrap();
 		br.write_aligned_at(2 * bs as u64, &vec![3; bs]).unwrap();
 		br.stage_publish();
