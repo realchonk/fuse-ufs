@@ -47,6 +47,10 @@ callers retain synchronous commits unless they call
 `enable_async_writeback()` before starting the write session.
 At most two epochs are resident (approximately 256 MiB total at the
 default, plus bounded overshoot, page maps and a coalescing buffer).
+Explicit limits up to 512 MiB per epoch are supported (approximately
+1 GiB of buffered pages at the maximum). The default remains 128 MiB.
+The byte limit includes metadata, and indirect-leaf transitions still
+force a drain, so a 512 MiB limit need not contain 512 MiB of file data.
 
 The per-epoch page-byte threshold is soft (one request of at most 32 filesystem
 blocks plus associated metadata may overshoot; the coalescing buffer is

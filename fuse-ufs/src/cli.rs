@@ -21,7 +21,7 @@ pub struct Cli {
 	pub profile: Profile,
 
 	/// Ordered append cache size in MiB (default 128 on async writable mounts; 0 disables).
-	#[arg(long, value_parser = clap::value_parser!(u32).range(0..=128))]
+	#[arg(long, value_parser = clap::value_parser!(u32).range(0..=512))]
 	pub writeback_mib: Option<u32>,
 
 	/// Use synchronous ordered epoch commits instead of the background writer (A/B testing).

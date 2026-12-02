@@ -365,7 +365,7 @@ impl<R: Backend> Ufs<R> {
 	/// existing synchronous path; the ceiling is a soft page-byte limit.
 	pub fn set_writeback_limit(&mut self, bytes: usize) -> IoResult<()> {
 		if self.session.get() != WriteSession::Idle ||
-			bytes > 128 * 1024 * 1024 ||
+			bytes > 512 * 1024 * 1024 ||
 			(bytes != 0 && !self.write_enabled())
 		{
 			return Err(err!(EINVAL));
