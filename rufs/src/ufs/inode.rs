@@ -73,13 +73,30 @@ impl<R: Backend> Ufs<R> {
 
 	pub fn inode_write(&mut self, inr: InodeNum, offset: u64, buffer: &[u8]) -> IoResult<usize> {
 		self.mutation_unfenced(|fs| {
+			let mut done = 0;
 			if fs.file.inner().writeback_limit() != 0 {
-				if let Some(n) = fs.try_ordered_append(inr, offset, buffer)? {
-					return Ok(n);
+				while done < buffer.len() {
+					let pos = offset.checked_add(done as u64).ok_or_else(|| err!(EFBIG))?;
+					match fs.try_ordered_append(inr, pos, &buffer[done..]) {
+						Ok(Some(n)) => done += n,
+						Ok(None) => break,
+						Err(e) if done != 0 && e.raw_os_error() == Some(libc::ENOSPC) => {
+							return Ok(done)
+						}
+						Err(e) => return Err(e),
+					}
+				}
+				if done != 0 && done == buffer.len() {
+					return Ok(done);
 				}
 				fs.commit_pending_for("append_fallback")?;
 			}
-			fs.inode_write_inner(inr, offset, buffer)
+			let pos = offset.checked_add(done as u64).ok_or_else(|| err!(EFBIG))?;
+			match fs.inode_write_inner(inr, pos, &buffer[done..]) {
+				Ok(n) => Ok(done + n),
+				Err(e) if done != 0 && e.raw_os_error() == Some(libc::ENOSPC) => Ok(done),
+				Err(e) => Err(e),
+			}
 		})
 	}
 

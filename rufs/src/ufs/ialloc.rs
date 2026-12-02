@@ -881,10 +881,10 @@ impl<R: Backend> Ufs<R> {
 		result
 	}
 
-	// Only aligned regular-file EOF appends into an existing indirect
-	// leaf enter the epoch. No freeing, relocation, inode allocation, or
-	// pointer-tree creation is allowed in this path. Reads observe all
-	// staged pages, but the backing disk sees none until commit.
+	// Aligned regular-file EOF appends may initialize detached indirect
+	// trees in the prerequisite phase. Never free reachable allocations
+	// or move an already allocated data block in this path. Each call
+	// handles at most one leaf; inode_write continues across boundaries.
 	pub(super) fn try_ordered_append(
 		&mut self,
 		inr: InodeNum,
@@ -911,45 +911,63 @@ impl<R: Backend> Ufs<R> {
 			.checked_add(data.len() as u64)
 			.ok_or_else(|| err!(EFBIG))?;
 		self.inode_check_size(end)?;
-		let InodeData::Blocks(blocks) = &ino.data else {
+		let InodeData::Blocks(mut blocks) = ino.data.clone() else {
 			return Ok(None);
 		};
-		let (leaf, slot) = match self.decode_blkidx(offset / bs as u64)? {
+		let (root, slots, depth) = match self.decode_blkidx(offset / bs as u64)? {
 			InodeBlock::Direct(_) => return Ok(None),
-			InodeBlock::Indirect1(slot) => (blocks.indirect[0] as u64, slot),
-			InodeBlock::Indirect2(high, slot) => {
-				let root = blocks.indirect[1] as u64;
-				if root == 0 {
-					return Ok(None);
-				}
-				(self.read_pblock_entry(root, high)?, slot)
-			}
-			InodeBlock::Indirect3(high, mid, slot) => {
-				let root = blocks.indirect[2] as u64;
-				if root == 0 {
-					return Ok(None);
-				}
-				let middle = self.read_pblock_entry(root, high)?;
-				if middle == 0 {
-					return Ok(None);
-				}
-				(self.read_pblock_entry(middle, mid)?, slot)
-			}
+			InodeBlock::Indirect1(slot) => (0, [slot, 0, 0], 1),
+			InodeBlock::Indirect2(high, low) => (1, [high, low, 0], 2),
+			InodeBlock::Indirect3(high, mid, low) => (2, [high, mid, low], 3),
 		};
-		if leaf == 0 || count > n - slot {
-			return Ok(None);
+		let slot = slots[depth - 1];
+		let count = count.min(n - slot);
+		let mut leaf = blocks.indirect[root] as u64;
+		let mut parent = None;
+		let mut existing = 0;
+		for &index in &slots[..depth - 1] {
+			if leaf == 0 {
+				break;
+			}
+			parent = Some((leaf, index));
+			leaf = self.read_pblock_entry(leaf, index)?;
+			existing += 1;
 		}
-		let pointer_offset = self.pblock_entry_offset(leaf, slot)?;
-		let mut old = vec![0; count * 8];
-		self.file.read_at(pointer_offset, &mut old)?;
-		if old.iter().any(|&byte| byte != 0) {
-			return Ok(None);
+		let missing = if leaf == 0 { depth - existing } else { 0 };
+		if missing != 0 {
+			// A detached table must occupy whole backing pages. Otherwise
+			// its initialization could share a publication page.
+			if !fs.is_multiple_of(self.file.inner().blksize() as u64) {
+				return Ok(None);
+			}
+		} else {
+			let pointer_offset = self.pblock_entry_offset(leaf, slot)?;
+			let mut old = vec![0; count * 8];
+			self.file.read_at(pointer_offset, &mut old)?;
+			if old.iter().any(|&byte| byte != 0) {
+				return Ok(None);
+			}
 		}
 		ino.blocks
-			.checked_add(data.len() as u64 / STAT_BLKSIZE)
+			.checked_add((count + missing) as u64 * bs as u64 / STAT_BLKSIZE)
 			.ok_or_else(|| err!(EIO))?;
 		let little = matches!(self.file.config(), Config::Little(_));
 		self.file.inner_mut().stage_prepare()?;
+
+		// Reserve the missing path before allocating data. Nothing in this
+		// vector is reachable yet; on ENOSPC return only these reservations.
+		let mut detached = Vec::with_capacity(missing);
+		for _ in 0..missing {
+			match self.blk_alloc_full_inner(false) {
+				Ok(ptr) => detached.push(ptr.get()),
+				Err(e) if e.raw_os_error() == Some(libc::ENOSPC) => {
+					self.rollback_detached_tables(&detached, bs as u64)?;
+					return Err(e);
+				}
+				Err(e) => return Err(e),
+			}
+		}
+
 		let mut pointers = Vec::with_capacity(count * 8);
 		let mut done = 0;
 		while done < count {
@@ -960,8 +978,8 @@ impl<R: Backend> Ufs<R> {
 			};
 			self.file
 				.write_extent_at(block * fs, &data[done * bs..(done + run) * bs])?;
-			for n in 0..run {
-				let ptr = block + n as u64 * (bs as u64 / fs);
+			for k in 0..run {
+				let ptr = block + k as u64 * (bs as u64 / fs);
 				let raw = if little {
 					ptr.to_le_bytes()
 				} else {
@@ -972,14 +990,56 @@ impl<R: Backend> Ufs<R> {
 			done += run;
 		}
 		if pointers.is_empty() {
+			self.rollback_detached_tables(&detached, bs as u64)?;
 			return Err(err!(ENOSPC));
 		}
-		let written = pointers.len() / 8 * bs;
+		let written = done * bs;
+
+		// Initialize all unreachable tables before publishing any external
+		// link. Internal links between detached tables are safe in phase one:
+		// no existing on-disk parent can reference them before its fence.
+		if missing != 0 {
+			for (idx, &ptr) in detached.iter().enumerate().rev() {
+				let mut table = vec![0; n];
+				if let Some(&child) = detached.get(idx + 1) {
+					table[slots[existing + idx]] = child;
+				}
+				self.write_pblock(ptr, &table)?;
+				self.file.inner_mut().mark_detached_table(ptr * fs);
+			}
+			leaf = *detached.last().expect("missing indirect leaf");
+		}
 		self.persist_superblock()?;
-		self.file.inner_mut().stage_publish();
+
+		// Appending to a table created in this epoch must keep that entire
+		// table in phase one, including modifications in later requests.
+		// A frozen predecessor's table instead belongs to phase two.
+		if !self.file.inner().is_detached_table(leaf * fs) {
+			self.file.inner_mut().stage_publish();
+		}
+		let pointer_offset = self.pblock_entry_offset(leaf, slot)?;
 		self.file.write_at(pointer_offset, &pointers)?;
+		if missing != 0 {
+			let child = detached[0];
+			if let Some((ptr, index)) = parent {
+				// Parent may itself be detached in this same epoch.
+				if self.file.inner().is_detached_table(ptr * fs) {
+					self.file.inner_mut().stage_prepare()?;
+				} else {
+					self.file.inner_mut().stage_publish();
+				}
+				self.write_pblock_entry(ptr, index, child)?;
+			} else {
+				blocks.indirect[root] = child as i64;
+			}
+			log::debug!(
+				"ordered append initialized {missing} detached indirect tables at offset {offset}"
+			);
+		}
+		self.file.inner_mut().stage_publish();
+		ino.data = InodeData::Blocks(blocks);
 		ino.size = offset + written as u64;
-		ino.blocks += written as u64 / STAT_BLKSIZE;
+		ino.blocks += (done + missing) as u64 * bs as u64 / STAT_BLKSIZE;
 		let now = std::time::SystemTime::now();
 		ino.set_mtime(now);
 		ino.set_ctime(now);
@@ -988,6 +1048,18 @@ impl<R: Backend> Ufs<R> {
 			self.submit_threshold()?;
 		}
 		Ok(Some(written))
+	}
+
+	// ENOSPC before any data allocation must not strand detached tables.
+	// Rollback is itself a prerequisite update to the current overlay.
+	fn rollback_detached_tables(&mut self, detached: &[u64], bs: u64) -> IoResult<()> {
+		for &ptr in detached.iter().rev() {
+			if let Err(e) = self.blk_free(ptr, bs) {
+				self.fail_write_session();
+				return Err(e);
+			}
+		}
+		Ok(())
 	}
 
 	fn plan_free_block(

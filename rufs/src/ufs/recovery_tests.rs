@@ -555,3 +555,158 @@ fn async_threshold_pipeline_drains_on_sync_and_conflicting_truncate() {
 		assert!(Ufs::open(file.path(), false).unwrap().info().clean);
 	}
 }
+
+#[test]
+fn ordered_indirect_growth_crosses_leaf_and_root_boundaries_without_draining() {
+	for config in [Config::little(), Config::big()] {
+		let (sb, _, _) = fixture(config);
+		let fs = sb.fsize as usize;
+		let bs = sb.bsize as usize;
+		let n = sb.nindir as u64;
+		let inr = InodeNum::ROOT;
+		// Use sparse EOFs to exercise all three levels on a tiny image.
+		for boundary in [
+			UFS_NDADDR as u64 + n,
+			UFS_NDADDR as u64 + 2 * n,
+			UFS_NDADDR as u64 + n + n * n,
+		] {
+			let (sb, img, cgo) = fixture(config);
+			let bytes = Rc::new(RefCell::new(img));
+			let writes = Rc::new(Cell::new(0));
+			let disk = FaultDisk {
+				bytes:  bytes.clone(),
+				pos:    0,
+				writes: writes.clone(),
+				limit:  usize::MAX,
+			};
+			let mut ufs = Ufs {
+				profile:    Profile::Ufs2,
+				session:    Default::default(),
+				pins:       Default::default(),
+				file:       Decoder::new(BlockReader::new(disk, fs, true), config),
+				superblock: sb,
+			};
+			ufs.set_writeback_limit(128 * 1024 * 1024).unwrap();
+			let offset = (boundary - 1) * bs as u64;
+			ufs.inode_truncate(inr, offset).unwrap();
+			let snapshot = bytes.borrow().clone();
+			let before = writes.get();
+			let mut payload = vec![1; 3 * bs];
+			payload[bs..2 * bs].fill(2);
+			payload[2 * bs..].fill(3);
+			assert_eq!(
+				ufs.inode_write(inr, offset, &payload).unwrap(),
+				payload.len()
+			);
+			// Update the newly detached leaf in a later request as well.
+			let tail = vec![4; bs];
+			assert_eq!(
+				ufs.inode_write(inr, offset + payload.len() as u64, &tail)
+					.unwrap(),
+				bs
+			);
+			payload.extend_from_slice(&tail);
+			assert_eq!(writes.get(), before);
+			assert_eq!(*bytes.borrow(), snapshot);
+			assert!(ufs.file.inner().has_staged_writes());
+			let mut out = vec![0; payload.len()];
+			assert_eq!(ufs.inode_read(inr, offset, &mut out).unwrap(), out.len());
+			assert_eq!(out, payload);
+			let ino = ufs.read_inode(inr).unwrap();
+			let allocated = 24 - ufs.superblock.cstotal.nbfree;
+			assert_eq!(ino.blocks, allocated as u64 * bs as u64 / 512);
+			ufs.commit_pending().unwrap();
+			let cg: CylGroup = ufs.file.decode_at(cgo).unwrap();
+			ufs.cg_check_fragments(0, &cg).unwrap();
+			assert_eq!(ufs.inode_read(inr, offset, &mut out).unwrap(), out.len());
+			assert_eq!(out, payload);
+			ufs.inode_truncate(inr, 0).unwrap();
+			assert_eq!(ufs.superblock.cstotal.nbfree, 24);
+		}
+	}
+}
+
+#[test]
+fn ordered_indirect_growth_enospc_rolls_back_unreachable_tables() {
+	for config in [Config::little(), Config::big()] {
+		for free in [1, 2, 3] {
+			let (mut sb, mut img, cgo) = fixture(config);
+			let fs = sb.fsize as usize;
+			let bs = sb.bsize as usize;
+			let n = sb.nindir as u64;
+			let mut d = Decoder::new(Cursor::new(&mut img[..]), config);
+			let mut cg: CylGroup = d.decode_at(cgo).unwrap();
+			cg.cs.nbfree = free;
+			sb.cstotal.nbfree = i64::from(free);
+			d.encode_at(cgo, &cg).unwrap();
+			d.write_at(cgo + 1032, &[0; 24]).unwrap();
+			d.write_at(cgo + 1032, &vec![0xff; free as usize]).unwrap();
+			let mut ufs = Ufs {
+				profile:    Profile::Ufs2,
+				session:    Default::default(),
+				pins:       Default::default(),
+				file:       Decoder::new(BlockReader::new(Cursor::new(img), fs, true), config),
+				superblock: sb,
+			};
+			ufs.set_writeback_limit(128 * 1024 * 1024).unwrap();
+			let inr = InodeNum::ROOT;
+			let offset = (UFS_NDADDR as u64 + n + n * n) * bs as u64;
+			ufs.inode_truncate(inr, offset).unwrap();
+			// A new triple-indirect path needs three tables and one data
+			// block. Fail both during reservation and after all tables.
+			assert_eq!(
+				ufs.inode_write(inr, offset, &vec![1; bs])
+					.unwrap_err()
+					.raw_os_error(),
+				Some(libc::ENOSPC)
+			);
+			assert_eq!(ufs.superblock.cstotal.nbfree, i64::from(free));
+			let ino = ufs.read_inode(inr).unwrap();
+			assert_eq!(ino.size, offset);
+			assert_eq!(ino.blocks, 0);
+			ufs.commit_pending().unwrap();
+			let cg: CylGroup = ufs.file.decode_at(cgo).unwrap();
+			ufs.cg_check_fragments(0, &cg).unwrap();
+		}
+	}
+}
+
+#[cfg(unix)]
+#[test]
+fn detached_indirect_growth_across_async_epochs_is_readable_after_sync() {
+	for config in [Config::little(), Config::big()] {
+		let (sb, img, _) = fixture(config);
+		let bs = sb.bsize as usize;
+		let n = sb.nindir as u64;
+		let offset = (UFS_NDADDR as u64 + n - 1) * bs as u64;
+		let inr = InodeNum::ROOT;
+		let mut file = tempfile::NamedTempFile::new().unwrap();
+		file.write_all(&img).unwrap();
+		file.as_file().sync_all().unwrap();
+		let mut ufs = Ufs::open(file.path(), true).unwrap();
+		ufs.set_writeback_limit(2 * bs).unwrap();
+		ufs.enable_async_writeback().unwrap();
+		ufs.begin_write_session().unwrap();
+		ufs.inode_truncate(inr, offset).unwrap();
+		let mut expected = Vec::new();
+		for k in 1..=8u8 {
+			let data = vec![k; bs];
+			ufs.inode_write(inr, offset + expected.len() as u64, &data)
+				.unwrap();
+			expected.extend_from_slice(&data);
+			let mut out = vec![0; expected.len()];
+			assert_eq!(ufs.inode_read(inr, offset, &mut out).unwrap(), out.len());
+			assert_eq!(out, expected);
+		}
+		ufs.sync_all().unwrap();
+		let mut ro = Ufs::open(file.path(), false).unwrap();
+		let mut out = vec![0; expected.len()];
+		assert_eq!(ro.inode_read(inr, offset, &mut out).unwrap(), out.len());
+		assert_eq!(out, expected);
+		drop(ro);
+		ufs.inode_truncate(inr, 0).unwrap();
+		assert_eq!(ufs.superblock.cstotal.nbfree, 24);
+		ufs.finish_write_session().unwrap();
+		assert!(Ufs::open(file.path(), false).unwrap().info().clean);
+	}
+}

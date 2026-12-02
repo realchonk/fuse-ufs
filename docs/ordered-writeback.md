@@ -9,10 +9,24 @@ a disposable image:
 fuse-ufs --profile ps5 --writeback-mib 128 -f -orw,noatime /dev/mapper/PS5_CLONE /mnt/ps5
 ```
 
-Aligned regular-file EOF appends into an existing indirect leaf enter an
-in-memory epoch spanning multiple write requests. The overlay provides
+Aligned regular-file EOF appends into indirect leaves enter an in-memory
+epoch spanning multiple write requests, including leaf transitions and
+detached indirect-tree construction. The overlay provides
 read-your-writes for data, inodes, indirect pointers and allocation maps.
 Pages in the prerequisite and publication sets must be disjoint.
+
+Experimental indirect growth initializes new, unreachable pointer tables
+in the prerequisite set. Links from reachable parent tables and inode
+roots remain in the publication set. Subsequent appends to a table
+created in the active epoch continue to modify prerequisite pages; after
+submission to the worker, that table is treated as reachable by the
+successor epoch. The existing inter-epoch fence order guarantees that
+the predecessor is fully committed before successor I/O starts. New
+tables must be aligned to backing-page boundaries; other geometries
+fall back to the original path. Writes crossing a leaf boundary are
+split into bounded prefixes inside the same write request. On ENOSPC
+before allocating any data, detached reservations are returned; after a
+successful prefix, the actual written byte count is returned.
 
 Both full-block batch paths prefer nearby contiguous runs, using the
 cluster bitmap when present and the fragment bitmap otherwise. Every
@@ -64,8 +78,8 @@ attribute/entry TTL is one second; automatic data invalidation and
 open-time data invalidation are retained. No background timer. Mount options sync and
 dirsync disable the default; explicitly enabling writeback with those
 options is rejected. Use --writeback-mib 0 to select the old path. Partial/unaligned
-writes, direct blocks, creation of indirect trees, and all deallocation
-retain the existing ordered path. Those operations are not yet optimized.
+writes, direct blocks, non-EOF writes and all deallocation retain the
+existing ordered path. Those operations are not yet optimized.
 
 Initial tests exercise phase ordering, overlay visibility, fence failure,
 multi-request append and truncate. Real-device power-loss behavior and
