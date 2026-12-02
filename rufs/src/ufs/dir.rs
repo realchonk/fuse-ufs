@@ -519,7 +519,7 @@ impl<R: Backend> Ufs<R> {
 
 		if !replace {
 			// User has requested to error if the destination already exists
-			match self.dir_lookup(s_dinr, s_name) {
+			match self.dir_lookup(d_dinr, d_name) {
 				Ok(_) => return Err(err!(EEXIST)),
 				// TODO: Need raw OS error here?
 				Err(e) if e.kind() == ErrorKind::NotFound => {}

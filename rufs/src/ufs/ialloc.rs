@@ -116,15 +116,17 @@ impl<R: Backend> Ufs<R> {
 
 		self.read_pblock(bno, block)?;
 
-		for (idx, bno) in block.iter().enumerate() {
-			if *bno == 0 {
+		// UFS allocates full blocks for indirect data, even at EOF. A table
+		// index is not an inode-relative logical block number.
+		let size = self.superblock.bsize as u64;
+		for &data_bno in block.iter() {
+			if data_bno == 0 {
 				continue;
 			}
-			let size = self.inode_get_block_size(ino, idx as u64)?;
-			self.inode_free_block(ino, *bno, size as u64)?;
+			self.inode_free_block(ino, data_bno, size)?;
 		}
 
-		self.blk_free(bno, self.superblock.bsize as u64)?;
+		self.blk_free(bno, size)?;
 
 		Ok(())
 	}
@@ -273,9 +275,7 @@ impl<R: Backend> Ufs<R> {
 				if bno == 0 {
 					continue;
 				}
-				let size = self
-					.inode_get_block_size(ino, begin_indir3 + off3 * pbp * pbp + off2 * pbp + i)?;
-				self.inode_free_block(ino, bno, size as u64)?;
+				self.inode_free_block(ino, bno, bs)?;
 			}
 			self.write_pblock(snd[off2 as usize], &block)?;
 			for i in (off2 + 1)..pbp {
@@ -290,7 +290,7 @@ impl<R: Backend> Ufs<R> {
 				self.inode_free_l2(ino, bno, &mut block)?;
 			}
 
-			self.write_pblock(iblocks.indirect[2] as u64, &block)?;
+			self.write_pblock(iblocks.indirect[2] as u64, &fst)?;
 			ino.data = InodeData::Blocks(iblocks);
 			return Ok(());
 		}
@@ -312,8 +312,7 @@ impl<R: Backend> Ufs<R> {
 				if bno == 0 {
 					continue;
 				}
-				let size = self.inode_get_block_size(ino, begin_indir2 + off2 * pbp + i)?;
-				self.inode_free_block(ino, bno, size as u64)?;
+				self.inode_free_block(ino, bno, bs)?;
 			}
 			self.write_pblock(fst[off1 as usize], &block)?;
 
@@ -339,8 +338,7 @@ impl<R: Backend> Ufs<R> {
 				if bno == 0 {
 					continue;
 				}
-				let size = self.inode_get_block_size(ino, begin_indir1 + i)?;
-				self.inode_free_block(ino, bno, size as u64)?;
+				self.inode_free_block(ino, bno, bs)?;
 			}
 
 			self.write_pblock(iblocks.indirect[0] as u64, &block)?;

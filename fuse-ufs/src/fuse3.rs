@@ -36,7 +36,39 @@ impl Filesystem for Fs {
 		Ok(())
 	}
 
-	fn destroy(&mut self) {}
+	fn destroy(&mut self) {
+		if let Err(e) = self.ufs.sync_all() {
+			log::error!("final filesystem sync failed: {e}");
+		}
+	}
+
+	fn fsync(
+		&mut self,
+		_req: &Request<'_>,
+		_ino: u64,
+		_fh: u64,
+		_datasync: bool,
+		reply: ReplyEmpty,
+	) {
+		match run(|| self.ufs.sync_all()) {
+			Ok(()) => reply.ok(),
+			Err(e) => reply.error(e),
+		}
+	}
+
+	fn fsyncdir(
+		&mut self,
+		_req: &Request<'_>,
+		_ino: u64,
+		_fh: u64,
+		_datasync: bool,
+		reply: ReplyEmpty,
+	) {
+		match run(|| self.ufs.sync_all()) {
+			Ok(()) => reply.ok(),
+			Err(e) => reply.error(e),
+		}
+	}
 
 	fn getattr(&mut self, _req: &Request<'_>, ino: u64, _fh: Option<u64>, reply: fuser::ReplyAttr) {
 		let f = || {
@@ -60,7 +92,7 @@ impl Filesystem for Fs {
 		reply.opened(0, 0);
 	}
 
-	// TODO: use offset in a less stupid way
+	// Stateless enumeration: resume after the last returned entry cookie.
 	fn readdir(
 		&mut self,
 		_req: &Request<'_>,
@@ -71,15 +103,20 @@ impl Filesystem for Fs {
 	) {
 		let f = || {
 			let inr = transino(inr)?;
-			if offset != 0 {
-				return Ok(());
+			if offset < 0 {
+				return Err(err!(EINVAL));
 			}
 
 			let mut i = 0;
 
 			self.ufs.dir_iter(inr, |name, inr, kind| {
 				i += 1;
-				if i > offset && reply.add(inr.get64(), i, kind.into(), name) {
+				let fuse_ino = if inr == InodeNum::ROOT {
+					fuser::FUSE_ROOT_ID
+				} else {
+					inr.get64()
+				};
+				if i > offset && reply.add(fuse_ino, i, kind.into(), name) {
 					return Some(());
 				}
 				None

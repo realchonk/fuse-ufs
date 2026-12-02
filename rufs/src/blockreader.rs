@@ -23,6 +23,8 @@ pub struct BlockReader<T: Backend> {
 	idx:   usize,
 	dirty: bool,
 	rw:    bool,
+	// After a failed backend write its cursor and on-disk contents are uncertain.
+	write_failed: bool,
 }
 
 impl BlockReader<File> {
@@ -38,6 +40,18 @@ impl BlockReader<File> {
 		let bs = 4096;
 		Ok(BlockReader::new(file, bs, rw))
 	}
+
+	/// Flush the underlying device, not just the userspace block buffer.
+	pub fn sync_all(&self) -> IoResult<()> {
+		self.check_write_state()?;
+		if self.dirty {
+			return Err(io::Error::other("unsaved filesystem block"));
+		}
+		if self.rw {
+			self.inner.sync_all().map_err(backend_err)?;
+		}
+		Ok(())
+	}
 }
 
 impl<T: Backend> BlockReader<T> {
@@ -49,7 +63,15 @@ impl<T: Backend> BlockReader<T> {
 			idx: bs,
 			dirty: false,
 			rw,
+			write_failed: false,
 		}
+	}
+
+	fn check_write_state(&self) -> IoResult<()> {
+		if self.write_failed {
+			return Err(io::Error::other("filesystem backend write failed; remount required"));
+		}
+		Ok(())
 	}
 
 	pub fn write_enabled(&self) -> bool {
@@ -86,6 +108,7 @@ impl<T: Backend> BlockReader<T> {
 	}
 
 	fn refill_if_empty(&mut self) -> IoResult<()> {
+		self.check_write_state()?;
 		if self.buffered() == 0 {
 			self.refill()?;
 		}
@@ -126,26 +149,24 @@ impl<T: Backend> Write for BlockReader<T> {
 	}
 
 	fn flush(&mut self) -> IoResult<()> {
+		self.check_write_state()?;
 		if !self.dirty {
 			return Ok(());
 		}
 
-		self.inner
-			.seek_relative(-(self.block.len() as i64))
-			.map_err(backend_err)?;
-		let mut num = 0;
-		while num < self.block.len() {
-			match self.inner.write(&self.block[num..]).map_err(backend_err)? {
-				0 => break,
-				n => num += n,
-			}
-		}
-		if num < self.block.len() {
-			let pos = self.inner.stream_position().map_err(backend_err)?;
-			log::error!(
-				"short write: pos={pos}, num={num}, len={}",
-				self.block.len()
-			);
+		let result = (|| -> IoResult<()> {
+			self.inner
+				.seek_relative(-(self.block.len() as i64))
+				.map_err(backend_err)?;
+			// write_all detects zero-progress/short writes and retries EINTR.
+			self.inner.write_all(&self.block).map_err(backend_err)
+		})();
+		if let Err(e) = result {
+			// Do not retry using a cursor that may have advanced partway through
+			// a block. Stop all subsequent backend operations on this mount.
+			self.write_failed = true;
+			log::error!("filesystem backend write failed: {e}");
+			return Err(e);
 		}
 		self.dirty = false;
 		Ok(())
@@ -166,6 +187,7 @@ impl<T: Backend> BufRead for BlockReader<T> {
 
 impl<T: Backend> Seek for BlockReader<T> {
 	fn seek(&mut self, pos: SeekFrom) -> IoResult<u64> {
+		self.check_write_state()?;
 		let bs = self.blksize() as u64;
 		match pos {
 			SeekFrom::Start(pos) => {
@@ -343,6 +365,51 @@ mod t {
 		fn seek(&mut self, _pos: SeekFrom) -> IoResult<u64> {
 			Ok(0)
 		}
+	}
+
+	struct ShortWriter {
+		data: io::Cursor<Vec<u8>>,
+		remaining: usize,
+	}
+
+	impl Read for ShortWriter {
+		fn read(&mut self, buf: &mut [u8]) -> IoResult<usize> {
+			self.data.read(buf)
+		}
+	}
+
+	impl Write for ShortWriter {
+		fn write(&mut self, buf: &[u8]) -> IoResult<usize> {
+			let n = self.remaining.min(buf.len());
+			let n = self.data.write(&buf[..n])?;
+			self.remaining -= n;
+			Ok(n)
+		}
+
+		fn flush(&mut self) -> IoResult<()> {
+			Ok(())
+		}
+	}
+
+	impl Seek for ShortWriter {
+		fn seek(&mut self, pos: SeekFrom) -> IoResult<u64> {
+			self.data.seek(pos)
+		}
+	}
+
+	#[test]
+	fn partial_backend_write_is_fatal() {
+		let mut br = BlockReader::new(ShortWriter {
+			data: io::Cursor::new(vec![0; 1024]),
+			remaining: 128,
+		}, 512, true);
+		assert_eq!(br.write(&[7; 512]).unwrap_err().kind(), io::ErrorKind::WriteZero);
+		assert!(br.dirty);
+		assert!(br.write_failed);
+		assert!(br.flush().is_err());
+		assert!(br.seek(SeekFrom::Start(512)).is_err());
+		assert!(br.write(&[1]).is_err());
+		assert!(br.read(&mut [0; 1]).is_err());
 	}
 
 	/// A backend error keeps its kind and cause, but not its errno.

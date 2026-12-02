@@ -1,6 +1,25 @@
 use super::*;
 use crate::err;
 
+// Block addresses are in fragments, not bytes.
+fn valid_free_extent(bno: u64, size: u64, fsize: u64, bsize: u64, frag: u64) -> bool {
+	fsize != 0 && frag != 0 && size != 0 && size <= bsize
+		&& size.is_multiple_of(fsize) && bno % frag + size / fsize <= frag
+}
+
+#[cfg(test)]
+#[test]
+fn fragment_address_alignment() {
+	// PS5 geometry: 64 KiB blocks, 8 KiB fragments.
+	for bno in [8, 8192, 16384, 65528, 425984 + 8192] {
+		assert!(valid_free_extent(bno, 65536, 8192, 65536, 8));
+		assert!(!valid_free_extent(bno + 1, 65536, 8192, 65536, 8));
+	}
+	assert!(valid_free_extent(8195, 40960, 8192, 65536, 8));
+	assert!(!valid_free_extent(8195, 49152, 8192, 65536, 8));
+	assert!(!valid_free_extent(8192, 0, 8192, 65536, 8));
+}
+
 impl<R: Backend> Ufs<R> {
 	/// See /sys/ufs/ffs/ffs_subr.c: ffs_isblock()
 	fn cg_isfreeblock(&mut self, cgo: u64, cg: &CylGroup, bno: u64) -> IoResult<bool> {
@@ -119,22 +138,31 @@ impl<R: Backend> Ufs<R> {
 		let fpg = sb.fpg as u64;
 		let frag = sb.frag;
 
-		assert_ne!(size, 0);
-		assert!(size <= bsize);
-		assert!(size.is_multiple_of(fsize));
-		assert!(bno % bsize / fsize + nfrag <= sb.frag as u64);
+		if !valid_free_extent(bno, size, fsize, bsize, frag as u64) {
+			log::error!("invalid free extent: bno={bno}, size={size}");
+			return Err(err!(EIO));
+		}
 
 		let cgi = bno / fpg;
+		if cgi >= sb.ncg as u64 {
+			log::error!("free extent outside filesystem: bno={bno}");
+			return Err(err!(EIO));
+		}
 		let cgo = self.cg_addr(cgi);
 		let mut cg: CylGroup = self.file.decode_at(cgo)?;
 
 		let bno = bno % fpg;
+		if cg.magic != CG_MAGIC || cg.ndblk < 0 || bno + nfrag > cg.ndblk as u64 {
+			log::error!("invalid cylinder group or free extent: cgi={cgi}, bno={bno}");
+			return Err(err!(EIO));
+		}
 
 		// TODO: fragacct and cg.cg_frsum
 
 		if size == bsize {
 			if !self.cg_isfullblock(cgo, &cg, bno)? {
-				panic!("freeing free block: cgi={cgi}, bno={bno}");
+				log::error!("freeing free block: cgi={cgi}, bno={bno}");
+				return Err(err!(EIO));
 			}
 
 			self.cg_setblock(cgo, &cg, bno, true)?;
@@ -142,13 +170,16 @@ impl<R: Backend> Ufs<R> {
 			cg.cs.nbfree += 1;
 			self.update_sb(|sb| sb.cstotal.nbfree += 1)?;
 		} else {
-			// deallocate fragments
+			// Validate every fragment before changing the bitmap.
 			for i in 0..nfrag {
 				let bno = bno + i;
 				if self.cg_isfreefrag(cgo, &cg, bno)? {
-					panic!("freeing free frag: cgi={cgi}, bno={bno}");
+					log::error!("freeing free frag: cgi={cgi}, bno={bno}");
+					return Err(err!(EIO));
 				}
-				self.cg_setfrag(cgo, &cg, bno, true)?;
+			}
+			for i in 0..nfrag {
+				self.cg_setfrag(cgo, &cg, bno + i, true)?;
 			}
 
 			cg.cs.nffree += nfrag as i32;

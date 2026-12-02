@@ -89,6 +89,11 @@ impl Ufs<File> {
 		let file = BlockReader::open(path, rw)?;
 		Self::new(file)
 	}
+
+	/// Durably synchronize the entire backing filesystem device.
+	pub fn sync_all(&self) -> IoResult<()> {
+		self.file.inner().sync_all()
+	}
 }
 
 impl<R: Backend> Ufs<R> {
