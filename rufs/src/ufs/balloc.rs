@@ -258,7 +258,55 @@ impl<R: Backend> Ufs<R> {
 		let fs = self.superblock.fsize as u64;
 		let blkno = self.blk_alloc_full()?;
 		let data = vec![0u8; bs];
-		self.file.encode_at(blkno.get() * fs, &data)?;
+		// Indirect blocks contain raw pointers, not a length-prefixed vector.
+		self.file.write_at(blkno.get() * fs, &data)?;
 		Ok(blkno)
 	}
+}
+
+#[cfg(test)]
+#[test]
+fn zeroed_indirect_block_has_no_length_prefix() {
+	use crate::ufs::testfs::{image, superblock};
+
+	let mut sb = superblock();
+	let bs = sb.bsize as usize;
+	let fs = sb.fsize as usize;
+	let bno = 64usize;
+	let start = bno * fs;
+	let end = start + bs;
+	sb.cstotal.nbfree = 1;
+	let mut img = image(&sb);
+	// Put one free block in the cylinder group's bitmap. Everything else
+	// is marked allocated, including the blocks neighboring this extent.
+	let cgo = sb.cblkno as usize * fs;
+	let mut cg: CylGroup = Decoder::new(Cursor::new([0u8; 4096]), Config::little())
+		.decode()
+		.unwrap();
+	cg.magic = CG_MAGIC;
+	cg.ndblk = sb.fpg as u32;
+	cg.cs.nbfree = 1;
+	cg.freeoff = 1024;
+	let mut decoder = Decoder::new(Cursor::new(&mut img[..]), Config::little());
+	decoder.encode_at(cgo as u64, &cg).unwrap();
+	decoder
+		.encode_at((cgo + cg.freeoff as usize + bno / 8) as u64, &0xffu8)
+		.unwrap();
+	img[start - 8..end + 8].fill(0xa5);
+
+	// Exercise the allocator itself on a small in-memory fixture. Skip
+	// mount-time checks, which require unrelated cylinder-group metadata.
+	let mut ufs = Ufs {
+		file: Decoder::new(BlockReader::new(Cursor::new(img), fs, true), Config::little()),
+		superblock: sb,
+	};
+	assert_eq!(ufs.blk_alloc_full_zeroed().unwrap().get(), bno as u64);
+	let mut pointers = vec![u64::MAX; bs / size_of::<u64>()];
+	ufs.read_pblock(bno as u64, &mut pointers).unwrap();
+	assert!(pointers.iter().all(|&p| p == 0));
+	let mut guard = [0u8; 8];
+	ufs.file.read_at((start - 8) as u64, &mut guard).unwrap();
+	assert_eq!(guard, [0xa5; 8]);
+	ufs.file.read_at(end as u64, &mut guard).unwrap();
+	assert_eq!(guard, [0xa5; 8]);
 }
