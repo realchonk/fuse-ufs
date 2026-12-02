@@ -1,6 +1,40 @@
 use super::*;
 use crate::err;
 
+// Scan complete blocks, starting at the allocation hint and wrapping once.
+// Incomplete blocks at the end of a cylinder group are never candidates.
+fn find_free_block(bitmap: &[u8], ndblk: u64, frag: u64, rotor: u64) -> Option<u64> {
+	let nblocks = ndblk / frag;
+	if nblocks == 0 {
+		return None;
+	}
+	let start = (rotor / frag) % nblocks;
+	for idx in (start..nblocks).chain(0..start) {
+		let bno = idx * frag;
+		let mask = (((1u16 << frag) - 1) << (bno % 8)) as u8;
+		if bitmap[(bno / 8) as usize] & mask == mask {
+			return Some(bno);
+		}
+	}
+	None
+}
+
+#[cfg(test)]
+#[test]
+fn full_block_bitmap_wraparound() {
+	for frag in [1u64, 2, 4, 8] {
+		let mut bitmap = [0u8; 4];
+		let mask = ((1u16 << frag) - 1) as u8;
+		bitmap[0] = mask;
+		bitmap[2] = mask;
+		assert_eq!(find_free_block(&bitmap, 32, frag, 8), Some(16));
+		assert_eq!(find_free_block(&bitmap, 32, frag, 24), Some(0));
+		assert_eq!(find_free_block(&bitmap, 16 + frag - 1, frag, 8), Some(0));
+		bitmap[0] = 0;
+		assert_eq!(find_free_block(&bitmap, 16 + frag - 1, frag, 8), None);
+	}
+}
+
 // Block addresses are in fragments, not bytes.
 fn valid_free_extent(bno: u64, size: u64, fsize: u64, bsize: u64, frag: u64) -> bool {
 	fsize != 0
@@ -245,29 +279,52 @@ impl<R: Backend> Ufs<R> {
 	}
 
 	pub(super) fn blk_alloc_full(&mut self) -> IoResult<NonZeroU64> {
+		self.assert_rw()?;
 		let sb = &self.superblock;
 		let frag = sb.frag as u64;
 		let fpg = sb.fpg as u64;
+		let ncg = sb.ncg as u64;
+		let bsize = sb.bsize as u64;
+		let size = sb.size as u64;
+		let start = if sb.cgrotor >= 0 && (sb.cgrotor as u64) < ncg {
+			sb.cgrotor as u64
+		} else {
+			0
+		};
 
-		for i in 0..(sb.ncg as u64) {
+		for i in (start..ncg).chain(0..start) {
 			let cgo = self.cg_addr(i);
 			let mut cg: CylGroup = self.file.decode_at(cgo)?;
+			if cg.magic != CG_MAGIC || cg.ndblk as u64 > fpg {
+				return Err(err!(EIO));
+			}
 			if cg.cs.nbfree <= 0 {
 				continue;
 			}
 
 			let ndblk = cg.ndblk as u64;
-
-			for bno in (0..ndblk).filter(|bno| bno % frag == 0 && bno + frag <= ndblk) {
-				if !self.cg_isfreeblock(cgo, &cg, bno)? {
-					continue;
+			let bitmap_len = ndblk.div_ceil(8);
+			if u64::from(cg.freeoff) + bitmap_len > bsize {
+				return Err(err!(EIO));
+			}
+			// Read the bitmap once, instead of seeking/refilling for each bit.
+			let mut bitmap = vec![0; bitmap_len as usize];
+			self.file
+				.read_at(cgo + u64::from(cg.freeoff), &mut bitmap)?;
+			if let Some(bno) = find_free_block(&bitmap, ndblk, frag, u64::from(cg.rotor)) {
+				let global = i * fpg + bno;
+				let blkno = NonZeroU64::new(global).ok_or_else(|| err!(EIO))?;
+				if global >= size || frag > size - global {
+					return Err(err!(EIO));
 				}
-
 				self.cg_setblock(cgo, &cg, bno, false)?;
 				cg.cs.nbfree -= 1;
+				cg.rotor = bno as u32;
 				self.file.encode_at(cgo, &cg)?;
-				self.update_sb(|sb| sb.cstotal.nbfree -= 1)?;
-				let blkno = NonZeroU64::new(i * fpg + bno).unwrap();
+				self.update_sb(|sb| {
+					sb.cstotal.nbfree -= 1;
+					sb.cgrotor = i as i32;
+				})?;
 				log::trace!("blk_alloc_full(): {blkno}");
 				return Ok(blkno);
 			}

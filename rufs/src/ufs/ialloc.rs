@@ -88,9 +88,16 @@ impl<R: Backend> Ufs<R> {
 
 		assert_eq!(block.len(), pbp);
 
-		self.file.seek(bno * fs)?;
-		for i in block.iter_mut() {
-			*i = self.file.decode()?;
+		let little = matches!(self.file.config(), Config::Little(_));
+		let mut bytes = vec![0; bs];
+		self.file.read_at(bno * fs, &mut bytes)?;
+		for (dst, src) in block.iter_mut().zip(bytes.chunks_exact(8)) {
+			let raw: [u8; 8] = src.try_into().unwrap();
+			*dst = if little {
+				u64::from_le_bytes(raw)
+			} else {
+				u64::from_be_bytes(raw)
+			};
 		}
 		Ok(())
 	}
@@ -102,11 +109,19 @@ impl<R: Backend> Ufs<R> {
 
 		assert_eq!(block.len(), pbp);
 
-		self.file.seek(bno * fs)?;
-		for i in block.iter() {
-			self.file.encode(i)?;
+		// Serialize the complete pointer table before writing it. Encoding each
+		// u64 separately flushes an entire backend block for every pointer.
+		let little = matches!(self.file.config(), Config::Little(_));
+		let mut bytes = Vec::with_capacity(bs);
+		for &ptr in block {
+			let raw = if little {
+				ptr.to_le_bytes()
+			} else {
+				ptr.to_be_bytes()
+			};
+			bytes.extend_from_slice(&raw);
 		}
-		Ok(())
+		self.file.write_at(bno * fs, &bytes)
 	}
 
 	fn inode_free_l1(&mut self, ino: &mut Inode, bno: u64, block: &mut [u64]) -> IoResult<()> {
@@ -500,5 +515,47 @@ impl<R: Backend> Ufs<R> {
 		log::trace!("inode_free_block({bno}, {size}): old_blocks={}", ino.blocks);
 		ino.blocks -= size / STAT_BLKSIZE;
 		Ok(())
+	}
+}
+
+#[cfg(test)]
+#[test]
+fn pointer_block_bulk_io_preserves_layout() {
+	use crate::ufs::testfs::superblock;
+	for (config, little) in [(Config::little(), true), (Config::big(), false)] {
+		let sb = superblock();
+		let bs = sb.bsize as usize;
+		let fs = sb.fsize as usize;
+		let bno = 64u64;
+		let start = bno as usize * fs;
+		let mut ufs = Ufs {
+			file: Decoder::new(
+				BlockReader::new(Cursor::new(vec![0xa5; start + bs + fs]), fs, true),
+				config,
+			),
+			superblock: sb,
+		};
+		let pointers: Vec<u64> = (0..bs / 8)
+			.map(|i| 0x0102030405060708u64 + i as u64)
+			.collect();
+		ufs.write_pblock(bno, &pointers).unwrap();
+		let mut actual = vec![0; bs];
+		ufs.file.read_at(start as u64, &mut actual).unwrap();
+		for (&ptr, raw) in pointers.iter().zip(actual.chunks_exact(8)) {
+			let expected = if little {
+				ptr.to_le_bytes()
+			} else {
+				ptr.to_be_bytes()
+			};
+			assert_eq!(raw, &expected[..]);
+		}
+		let mut decoded = vec![0; pointers.len()];
+		ufs.read_pblock(bno, &mut decoded).unwrap();
+		assert_eq!(decoded, pointers);
+		let mut guard = [0; 8];
+		ufs.file.read_at(start as u64 - 8, &mut guard).unwrap();
+		assert_eq!(guard, [0xa5; 8]);
+		ufs.file.read_at((start + bs) as u64, &mut guard).unwrap();
+		assert_eq!(guard, [0xa5; 8]);
 	}
 }
