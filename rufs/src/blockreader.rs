@@ -1143,7 +1143,7 @@ mod t {
 		}).unwrap();
 		assert!(br.inflight.is_some());
 		assert_eq!(br.staged_bytes(), 0);
-		assert_eq!(br.seek(SeekFrom::Current(0)).unwrap(), 8);
+		assert_eq!(br.stream_position().unwrap(), 8);
 		let mut out = vec![0; bs];
 		br.read_aligned_at(bs as u64, &mut out).unwrap();
 		assert_eq!(out, vec![1; bs]);
