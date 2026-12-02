@@ -297,7 +297,10 @@ fn zeroed_indirect_block_has_no_length_prefix() {
 	// Exercise the allocator itself on a small in-memory fixture. Skip
 	// mount-time checks, which require unrelated cylinder-group metadata.
 	let mut ufs = Ufs {
-		file: Decoder::new(BlockReader::new(Cursor::new(img), fs, true), Config::little()),
+		file: Decoder::new(
+			BlockReader::new(Cursor::new(img), fs, true),
+			Config::little(),
+		),
 		superblock: sb,
 	};
 	assert_eq!(ufs.blk_alloc_full_zeroed().unwrap().get(), bno as u64);
