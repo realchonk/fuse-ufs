@@ -3,7 +3,8 @@ use std::io::{Error, ErrorKind, Read, Result, Seek, SeekFrom, Write};
 use bincode_next::{
 	config::{BigEndian, Configuration, Fixint, LittleEndian, MsbFirst, NoLimit, SkipBitPacking},
 	error::DecodeError,
-	Decode, Encode,
+	Decode,
+	Encode,
 };
 
 #[derive(Clone, Copy)]
@@ -32,9 +33,11 @@ impl Config {
 			Self::Little(cfg) => bincode_next::decode_from_std_read(rdr, *cfg),
 			Self::Big(cfg) => bincode_next::decode_from_std_read(rdr, *cfg),
 		}
-		.map_err(|e| match e {
-			DecodeError::Io { inner, .. } => inner,
-			_ => Error::new(ErrorKind::InvalidInput, "failed to decode"),
+		.map_err(|e| {
+			match e {
+				DecodeError::Io { inner, .. } => inner,
+				_ => Error::new(ErrorKind::InvalidInput, "failed to decode"),
+			}
 		})
 	}
 
@@ -49,7 +52,7 @@ impl Config {
 }
 
 pub struct Decoder<T: Read> {
-	inner: T,
+	inner:  T,
 	config: Config,
 }
 
@@ -60,6 +63,10 @@ impl<T: Read> Decoder<T> {
 
 	pub fn inner(&self) -> &T {
 		&self.inner
+	}
+
+	pub(crate) fn inner_mut(&mut self) -> &mut T {
+		&mut self.inner
 	}
 
 	pub fn decode<X: Decode<()>>(&mut self) -> Result<X> {
@@ -85,8 +92,12 @@ impl<T: Read + Write> Decoder<T> {
 	}
 
 	pub fn fill(&mut self, b: u8, num: usize) -> Result<()> {
-		for _ in 0..num {
-			self.write(&[b])?;
+		let chunk = [b; 4096];
+		let mut remaining = num;
+		while remaining != 0 {
+			let n = remaining.min(chunk.len());
+			self.write(&chunk[..n])?;
+			remaining -= n;
 		}
 		Ok(())
 	}
@@ -125,13 +136,33 @@ impl<T: Read + Write + Seek> Decoder<T> {
 	}
 
 	pub fn encode_at(&mut self, pos: u64, x: &impl Encode) -> Result<()> {
-		self.seek(pos)?;
-		self.encode(x)
+		// Serialize fields before touching the write-through backend.
+		let mut bytes = Vec::new();
+		self.config.encode(&mut bytes, x)?;
+		self.write_at(pos, &bytes)
+	}
+}
+
+impl<T: crate::Backend> Decoder<crate::BlockReader<T>> {
+	// Bypass the page buffer for full aligned data runs, but preserve the
+	// ordinary buffered path for partial fragments and unaligned reads.
+	pub(crate) fn read_extent_at(&mut self, pos: u64, buf: &mut [u8]) -> Result<()> {
+		let bs = self.inner.blksize();
+		if pos.is_multiple_of(bs as u64) && buf.len().is_multiple_of(bs) {
+			self.inner.read_aligned_at(pos, buf)
+		} else {
+			self.read_at(pos, buf)
+		}
 	}
 
-	pub fn fill_at(&mut self, pos: u64, b: u8, num: usize) -> Result<()> {
-		self.seek(pos)?;
-		self.fill(b, num)
+	// Preserve read-modify-write for unaligned metadata and fragments.
+	pub fn write_extent_at(&mut self, pos: u64, buf: &[u8]) -> Result<()> {
+		let bs = self.inner.blksize();
+		if pos.is_multiple_of(bs as u64) && buf.len().is_multiple_of(bs) {
+			self.inner.write_aligned_at(pos, buf)
+		} else {
+			self.write_at(pos, buf)
+		}
 	}
 }
 
@@ -144,6 +175,43 @@ mod t {
 	impl Read for Failing {
 		fn read(&mut self, _buf: &mut [u8]) -> Result<usize> {
 			Err(Error::other("device failed"))
+		}
+	}
+
+	#[test]
+	fn encode_at_coalesces_fields_and_preserves_neighbors() {
+		use std::io::Cursor;
+
+		use crate::BlockReader;
+		for config in [Config::little(), Config::big()] {
+			let mut image = vec![0xa5; 1024];
+			let mut d = Decoder::new(
+				BlockReader::new(Cursor::new(&mut image[..]), 512, true),
+				config,
+			);
+			let record = (1u32, 2u64, 3u16, [4u32; 8]);
+			d.encode_at(20, &record).unwrap();
+			assert_eq!(d.inner().write_epoch(), 1);
+			assert_eq!(
+				d.decode_at::<(u32, u64, u16, [u32; 8])>(20).unwrap(),
+				record
+			);
+			d.encode_at(500, &record).unwrap();
+			assert_eq!(d.inner().write_epoch(), 3);
+			assert_eq!(
+				d.decode_at::<(u32, u64, u16, [u32; 8])>(500).unwrap(),
+				record
+			);
+			d.seek(100).unwrap();
+			d.fill(0, 12).unwrap();
+			assert_eq!(d.inner().write_epoch(), 4);
+			assert_eq!(image[19], 0xa5);
+			assert_eq!(image[66], 0xa5);
+			assert_eq!(image[99], 0xa5);
+			assert_eq!(&image[100..112], &[0; 12]);
+			assert_eq!(image[112], 0xa5);
+			assert_eq!(image[499], 0xa5);
+			assert_eq!(image[546], 0xa5);
 		}
 	}
 

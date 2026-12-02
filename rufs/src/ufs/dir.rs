@@ -5,11 +5,11 @@ use crate::{err, InodeNum};
 
 #[derive(Debug, Clone, Copy)]
 struct Header {
-	inr: InodeNum,
-	reclen: u16,
-	dtype: u8,
+	inr:     InodeNum,
+	reclen:  u16,
+	dtype:   u8,
 	namelen: u8,
-	name: [u8; UFS_MAXNAMELEN + 1],
+	name:    [u8; UFS_MAXNAMELEN + 1],
 }
 
 impl Header {
@@ -45,10 +45,10 @@ impl Header {
 		let kind: u8 = file.decode()?;
 		let namelen: u8 = file.decode()?;
 		// The checks of fsck's dircheck().
-		if reclen < 8
-			|| !reclen.is_multiple_of(4)
-			|| u64::from(reclen) > end - pos
-			|| (inr.get() != 0 && reclen < dirsiz(namelen))
+		if reclen < 8 ||
+			!reclen.is_multiple_of(4) ||
+			u64::from(reclen) > end - pos ||
+			(inr.get() != 0 && reclen < dirsiz(namelen))
 		{
 			log::error!(
 				"Header::parse(): corrupt record at {pos}: inr={inr}, reclen={reclen}, \
@@ -177,17 +177,19 @@ fn readdir_block<T>(
 				continue;
 			}
 			// DT_UNKNOWN, or a d_type that is not defined: the inode knows.
-			None => match kind_of(hdr.inr) {
-				Ok(kind) => kind,
-				Err(e) if strict => return Err(e),
-				Err(e) => {
-					log::error!(
-						"readdir_block({inr}): skipping \"{}\": {e}",
-						hdr.name().escape_ascii()
-					);
-					continue;
+			None => {
+				match kind_of(hdr.inr) {
+					Ok(kind) => kind,
+					Err(e) if strict => return Err(e),
+					Err(e) => {
+						log::error!(
+							"readdir_block({inr}): skipping \"{}\": {e}",
+							hdr.name().escape_ascii()
+						);
+						continue;
+					}
 				}
-			},
+			}
 		};
 
 		let res = f(hdr.name(), hdr.inr, kind);
@@ -466,6 +468,8 @@ impl<R: Backend> Ufs<R> {
 		dino.assert_dir()?;
 		self.dir_check_size(dinr, &dino)?;
 
+		// Directory entries must not reference an uncommitted inode.
+		self.ordering_barrier()?;
 		let mut entry = Header::new(inr, kind, name.as_encoded_bytes());
 
 		let mut block = [0u8; DIRBLKSIZE];
@@ -484,7 +488,9 @@ impl<R: Backend> Ufs<R> {
 		}
 
 		log::trace!("dir_link({dinr}, {inr}, {name:?}, {kind:?}): extending directory for new entry: {entry:?}");
-		self.inode_truncate(dinr, dino.size + DIRBLKSIZE as u64)?;
+		// Extend through inode_write itself so an ENOSPC cannot leave a
+		// published, uninitialized directory chunk.
+		block.fill(0);
 		entry.reclen = DIRBLKSIZE as u16;
 		entry.write(&mut Decoder::new(
 			Cursor::new(&mut block as &mut [u8]),
@@ -494,12 +500,152 @@ impl<R: Backend> Ufs<R> {
 		Ok(())
 	}
 
+	// Replace the inode and type of an existing entry without removing its
+	// name or allocating a new directory record. Used for rename replacement
+	// and for updating the parent pointer of a moved directory.
+	fn dir_retarget(
+		&mut self,
+		dinr: InodeNum,
+		name: &OsStr,
+		old: InodeNum,
+		new: InodeNum,
+		kind: InodeType,
+	) -> IoResult<()> {
+		let ino = self.read_inode(dinr)?;
+		ino.assert_dir()?;
+		self.dir_check_size(dinr, &ino)?;
+		let mut block = [0u8; DIRBLKSIZE];
+		for pos in (0..ino.size).step_by(DIRBLKSIZE) {
+			if self.dir_read_chunk(dinr, &ino, pos, &mut block)? != DIRBLKSIZE {
+				return Err(err!(EIO));
+			}
+			let mut file = Decoder::new(Cursor::new(&mut block[..]), self.file.config());
+			loop {
+				let off = file.pos()?;
+				let Some(mut hdr) = Header::parse(&mut file, DIRBLKSIZE as u64)? else {
+					break;
+				};
+				if hdr.inr.get() != 0 && hdr.name() == name.as_encoded_bytes() {
+					if hdr.inr != old {
+						return Err(err!(EIO));
+					}
+					hdr.inr = new;
+					hdr.dtype = dtype_of(kind);
+					file.seek(off)?;
+					hdr.write(&mut file)?;
+					self.inode_write(dinr, pos, &block)?;
+					return Ok(());
+				}
+			}
+		}
+		Err(err!(ENOENT))
+	}
+
+	fn dir_require_empty(&mut self, inr: InodeNum, parent: InodeNum) -> IoResult<()> {
+		let ino = self.read_inode(inr)?;
+		ino.assert_dir()?;
+		if self
+			.dir_iter_bytes(inr, |name, _, _| {
+				(name != b"." && name != b"..").then_some(())
+			})?
+			.is_some()
+		{
+			return Err(err!(ENOTEMPTY));
+		}
+		if ino.nlink != 2 ||
+			self.dir_lookup_bytes(inr, b".")? != inr ||
+			self.dir_lookup_bytes(inr, b"..")? != parent
+		{
+			return Err(err!(EIO));
+		}
+		Ok(())
+	}
+
+	// Reject moves beneath the source itself, and detect corrupt parent loops.
+	fn dir_check_move(&mut self, source: InodeNum, mut parent: InodeNum) -> IoResult<()> {
+		let mut visited = std::collections::BTreeSet::new();
+		loop {
+			if parent == source {
+				return Err(err!(EINVAL));
+			}
+			if parent == InodeNum::ROOT {
+				return Ok(());
+			}
+			if !visited.insert(parent) {
+				return Err(err!(EIO));
+			}
+			parent = self.dir_lookup_bytes(parent, b"..")?;
+		}
+	}
+
+	fn dir_adjust_parent(&mut self, inr: InodeNum, delta: i32) -> IoResult<()> {
+		if delta == 0 {
+			return Ok(());
+		}
+		let mut ino = self.read_inode(inr)?;
+		ino.assert_dir()?;
+		ino.nlink = u16::try_from(i32::from(ino.nlink) + delta).map_err(|_| err!(EMLINK))?;
+		ino.set_ctime(std::time::SystemTime::now());
+		self.write_inode(inr, &ino)
+	}
+
+	// Validate a new name before allocating any inode or directory storage.
+	pub(super) fn dir_require_absent(&mut self, dinr: InodeNum, name: &OsStr) -> IoResult<()> {
+		check_name_is_legal(name.as_encoded_bytes(), false)?;
+		let parent = self.read_inode(dinr)?;
+		parent.assert_dir()?;
+		if parent.nlink == 0 {
+			return Err(err!(ENOENT));
+		}
+		match self.dir_lookup(dinr, name) {
+			Ok(_) => Err(err!(EEXIST)),
+			Err(e) if e.raw_os_error() == Some(libc::ENOENT) => Ok(()),
+			Err(e) => Err(e),
+		}
+	}
+
+	/// Create another directory entry for an existing non-directory inode.
+	pub fn link(&mut self, inr: InodeNum, dinr: InodeNum, name: &OsStr) -> IoResult<InodeAttr> {
+		self.mutation("link", |fs| fs.link_inner(inr, dinr, name))
+	}
+
+	fn link_inner(&mut self, inr: InodeNum, dinr: InodeNum, name: &OsStr) -> IoResult<InodeAttr> {
+		self.assert_rw()?;
+		self.dir_require_absent(dinr, name)?;
+		let ino = self.read_inode(inr)?;
+		if ino.kind() == InodeType::Directory {
+			return Err(err!(EPERM));
+		}
+		if ino.nlink == 0 {
+			return Err(err!(ENOENT));
+		}
+		if ino.nlink == u16::MAX {
+			return Err(err!(EMLINK));
+		}
+		// Persist the increment before a second name can reference the
+		// inode. On ENOSPC undo the unpublished link count.
+		self.inode_bump(inr)?;
+		if let Err(e) = self.dir_newlink(dinr, inr, name, ino.kind()) {
+			return self.rollback_new_inode(inr, 1, e);
+		}
+		self.inode_attr(inr)
+	}
+
 	pub fn unlink(&mut self, dinr: InodeNum, name: &OsStr) -> IoResult<()> {
+		self.mutation("unlink", |fs| fs.unlink_inner(dinr, name))
+	}
+
+	fn unlink_inner(&mut self, dinr: InodeNum, name: &OsStr) -> IoResult<()> {
 		log::trace!("unlink({dinr}, {name:?});");
 		self.assert_rw()?;
-		let inr = self.dir_unlink(dinr, name)?;
-		self.inode_free(inr)?;
-		Ok(())
+		check_name_is_legal(name.as_encoded_bytes(), false)?;
+		let inr = self.dir_lookup(dinr, name)?;
+		if self.read_inode(inr)?.kind() == InodeType::Directory {
+			return Err(err!(EISDIR));
+		}
+		self.dir_unlink(dinr, name)?;
+		self.ordering_barrier()?;
+		self.inode_free(inr)
 	}
 
 	pub fn rename(
@@ -510,68 +656,131 @@ impl<R: Backend> Ufs<R> {
 		s_name: &OsStr,
 		replace: bool,
 	) -> IoResult<InodeNum> {
-		log::trace!("rename({d_dinr}, {d_name:?} {s_dinr}, {s_name:?}, {replace});");
+		self.mutation("rename", |fs| {
+			fs.rename_inner(d_dinr, d_name, s_dinr, s_name, replace)
+		})
+	}
+
+	fn rename_inner(
+		&mut self,
+		d_dinr: InodeNum,
+		d_name: &OsStr,
+		s_dinr: InodeNum,
+		s_name: &OsStr,
+		replace: bool,
+	) -> IoResult<InodeNum> {
 		self.assert_rw()?;
-
+		check_name_is_legal(s_name.as_encoded_bytes(), false)?;
+		check_name_is_legal(d_name.as_encoded_bytes(), false)?;
 		let inr = self.dir_lookup(s_dinr, s_name)?;
-
-		if !replace {
-			// User has requested to error if the destination already exists
-			match self.dir_lookup(d_dinr, d_name) {
-				Ok(_) => return Err(err!(EEXIST)),
-				// TODO: Need raw OS error here?
-				Err(e) if e.kind() == ErrorKind::NotFound => {}
-				// TODO: Might want to handle not a directory etc specially.
-				Err(e) => return Err(e),
+		let kind = self.read_inode(inr)?.kind();
+		let directory = kind == InodeType::Directory;
+		if self.read_inode(d_dinr)?.nlink == 0 {
+			return Err(err!(ENOENT));
+		}
+		let dest = match self.dir_lookup(d_dinr, d_name) {
+			Ok(target) => Some(target),
+			Err(e) if e.raw_os_error() == Some(libc::ENOENT) => None,
+			Err(e) => return Err(e),
+		};
+		if let Some(target) = dest {
+			if !replace {
+				return Err(err!(EEXIST));
 			}
-		} else {
-			// Not sure whether the kernel ensures for us that the file no longer exists,
-			// if this triggers we know we guessed wrong.
-			match self.unlink(d_dinr, d_name) {
-				    Ok(_) => log::warn!("rename({d_dinr}, {d_name:?} {s_dinr}, {s_name:?}, {replace}): Destination already exists, unlinked"),
-					// TODO: Need raw OS error here?
-					Err(e) if e.kind() == ErrorKind::NotFound => { },
-					// TODO: Handle not a directory etc.
-					Err(e) => return Err(e),
-				}
+			// Identical path or two hard links to the same inode: no-op.
+			if target == inr {
+				return Ok(inr);
+			}
+			let target_dir = self.read_inode(target)?.kind() == InodeType::Directory;
+			if directory && !target_dir {
+				return Err(err!(ENOTDIR));
+			}
+			if !directory && target_dir {
+				return Err(err!(EISDIR));
+			}
+			if target_dir {
+				self.dir_require_empty(target, d_dinr)?;
+			}
+		}
+		let cross_parent = directory && d_dinr != s_dinr;
+		if directory {
+			if self.dir_lookup_bytes(inr, b"..")? != s_dinr {
+				return Err(err!(EIO));
+			}
+			self.dir_check_move(inr, d_dinr)?;
+		}
+		let source_delta = -i32::from(cross_parent);
+		let dest_delta = i32::from(cross_parent) - i32::from(directory && dest.is_some());
+		// Preflight link-count arithmetic before any namespace mutation.
+		for (parent, delta) in [(s_dinr, source_delta), (d_dinr, dest_delta)] {
+			let parent = self.read_inode(parent)?;
+			parent.assert_dir()?;
+			u16::try_from(i32::from(parent.nlink) + delta).map_err(|_| err!(EMLINK))?;
 		}
 
-		let kind = self.inode_attr(inr)?.kind;
-		// unlink decrements the refcount, if it reaches 0 the file may get removed.
-		// Bump the counter before to workaround.
-		self.inode_bump(inr)?;
-		self.dir_newlink(d_dinr, inr, d_name, kind)?;
-
-		self.unlink(s_dinr, s_name)?;
+		if let Some(target) = dest {
+			self.dir_retarget(d_dinr, d_name, target, inr, kind)?;
+		} else {
+			// Allocate the destination before removing the source so ordinary
+			// ENOSPC does not lose the source name.
+			self.dir_newlink(d_dinr, inr, d_name, kind)?;
+		}
+		// The new name must survive a crash before the old name can vanish.
+		self.ordering_barrier()?;
+		self.dir_unlink(s_dinr, s_name)?;
+		if cross_parent {
+			self.dir_retarget(inr, OsStr::new(".."), s_dinr, d_dinr, InodeType::Directory)?;
+		}
+		self.dir_adjust_parent(s_dinr, source_delta)?;
+		self.dir_adjust_parent(d_dinr, dest_delta)?;
+		self.inode_touch_change(inr)?;
+		if let Some(target) = dest {
+			self.ordering_barrier()?;
+			if directory {
+				// Remove the target's "." link as well as its parent entry.
+				// Its storage remains available to any existing open handle.
+				self.inode_free(target)?;
+			}
+			self.inode_free(target)?;
+		}
 		Ok(inr)
 	}
 
 	pub fn rmdir(&mut self, dinr: InodeNum, name: &OsStr) -> IoResult<()> {
+		self.mutation("rmdir", |fs| fs.rmdir_inner(dinr, name))
+	}
+
+	fn rmdir_inner(&mut self, dinr: InodeNum, name: &OsStr) -> IoResult<()> {
 		self.assert_rw()?;
+		check_name_is_legal(name.as_encoded_bytes(), false)?;
 		let inr = self.dir_lookup(dinr, name)?;
-		let x = self.dir_iter_bytes(inr, |name, _inr, kind| {
-			if kind != InodeType::Directory || (name != b"." && name != b"..") {
-				Some(name.to_vec())
-			} else {
-				None
-			}
-		})?;
-
-		if let Some(x) = x {
-			log::debug!(
-				"rmdir({dinr}, \"{}\"): not empty: \"{}\"",
-				name.as_encoded_bytes().escape_ascii(),
-				x.escape_ascii()
-			);
-			return Err(err!(ENOTEMPTY));
-		}
-
-		assert_eq!(inr, self.dir_unlink(dinr, name)?);
-
-		self.unlink(inr, OsStr::new(".."))?;
-		self.unlink(inr, OsStr::new("."))?;
+		self.dir_require_empty(inr, dinr)?;
+		self.dir_unlink(dinr, name)?;
+		self.dir_adjust_parent(dinr, -1)?;
+		self.ordering_barrier()?;
 		self.inode_free(inr)?;
-		Ok(())
+		self.inode_free(inr)
+	}
+
+	// No directory entry was published on an ordinary ENOSPC. Reclaim
+	// the new inode; for uncertain I/O failures do not guess at ownership.
+	pub(super) fn rollback_new_inode<T>(
+		&mut self,
+		inr: InodeNum,
+		links: u16,
+		e: IoError,
+	) -> IoResult<T> {
+		if e.raw_os_error() == Some(libc::ENOSPC) {
+			for _ in 0..links {
+				if let Err(rollback) = self.inode_free(inr) {
+					self.fail_write_session();
+					return Err(rollback);
+				}
+			}
+		} else {
+			self.fail_write_session();
+		}
+		Err(e)
 	}
 
 	pub fn mknod(
@@ -583,12 +792,31 @@ impl<R: Backend> Ufs<R> {
 		uid: u32,
 		gid: u32,
 	) -> IoResult<InodeAttr> {
+		self.mutation("mknod", |fs| {
+			fs.mknod_inner(dinr, name, kind, perm, uid, gid)
+		})
+	}
+
+	fn mknod_inner(
+		&mut self,
+		dinr: InodeNum,
+		name: &OsStr,
+		kind: InodeType,
+		perm: u16,
+		uid: u32,
+		gid: u32,
+	) -> IoResult<InodeAttr> {
 		self.assert_rw()?;
-		check_name_is_legal(name.as_encoded_bytes(), false)?;
+		self.dir_require_absent(dinr, name)?;
 		let mut ino = Inode::new(kind, perm, uid, gid, self.superblock.bsize as u32);
 		let inr = self.inode_alloc(&mut ino)?;
-		self.dir_newlink(dinr, inr, name, kind)?;
-		Ok(ino.as_attr(inr))
+		if let Err(e) = self.inherit_creation_acl(dinr, inr) {
+			return self.rollback_new_inode(inr, 1, e);
+		}
+		if let Err(e) = self.dir_newlink(dinr, inr, name, kind) {
+			return self.rollback_new_inode(inr, 1, e);
+		}
+		self.inode_attr(inr)
 	}
 
 	pub fn mkdir(
@@ -599,22 +827,45 @@ impl<R: Backend> Ufs<R> {
 		uid: u32,
 		gid: u32,
 	) -> IoResult<InodeAttr> {
-		let inr = self
-			.mknod(dinr, name, InodeType::Directory, perm, uid, gid)?
-			.inr;
+		self.mutation("mkdir", |fs| fs.mkdir_inner(dinr, name, perm, uid, gid))
+	}
 
-		let mut dino = self.read_inode(dinr)?;
-		dino.nlink += 1;
-		self.write_inode(dinr, &dino)?;
+	fn mkdir_inner(
+		&mut self,
+		dinr: InodeNum,
+		name: &OsStr,
+		perm: u16,
+		uid: u32,
+		gid: u32,
+	) -> IoResult<InodeAttr> {
+		self.assert_rw()?;
+		self.dir_require_absent(dinr, name)?;
+		let parent = self.read_inode(dinr)?;
+		parent.nlink.checked_add(1).ok_or_else(|| err!(EMLINK))?;
 
-		// update nlink
+		let mut ino = Inode::new(
+			InodeType::Directory,
+			perm,
+			uid,
+			gid,
+			self.superblock.bsize as u32,
+		);
+		let inr = self.inode_alloc(&mut ino)?;
+		let block = newdir(dinr, inr, self.file.config())?;
+		if let Err(e) = self.inode_write(inr, 0, &block) {
+			return self.rollback_new_inode(inr, 1, e);
+		}
+		if let Err(e) = self.inherit_creation_acl(dinr, inr) {
+			return self.rollback_new_inode(inr, 1, e);
+		}
+		// Initialize "." and ".." before exposing the new directory.
 		let mut ino = self.read_inode(inr)?;
 		ino.nlink = 2;
 		self.write_inode(inr, &ino)?;
-
-		let block = newdir(dinr, inr, self.file.config())?;
-		self.inode_truncate(inr, block.len() as u64)?;
-		self.inode_write(inr, 0, &block)?;
+		if let Err(e) = self.dir_newlink(dinr, inr, name, InodeType::Directory) {
+			return self.rollback_new_inode(inr, 2, e);
+		}
+		self.dir_adjust_parent(dinr, 1)?;
 
 		let ino = self.read_inode(inr)?;
 		Ok(ino.as_attr(inr))
@@ -810,7 +1061,7 @@ mod t {
 		let mut ino = Inode::new(InodeType::Directory, 0o755, 0, 0, 32768);
 		ino.size = size;
 		ino.data = InodeData::Blocks(InodeBlocks {
-			direct: [56; UFS_NDADDR],
+			direct:   [56; UFS_NDADDR],
 			indirect: [0; 3],
 		});
 		put_inode(&mut img, root, &ino);

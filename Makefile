@@ -25,6 +25,11 @@ test:
 	cargo test -p rufs --ignore-rust-version
 	cargo test ${FUSE_UFS_FLAGS}
 
+# FreeBSD only; mdconfig and fsck_ffs require root or noninteractive sudo.
+test-native:
+	test "$(uname)" = FreeBSD
+	RUFS_NATIVE_FSCK=1 cargo test ${FUSE_UFS_FLAGS} --test integration -- --test-threads=1
+
 fuz:
 	mkdir -p fuzz/corpus/ufs/
 	unzstd -o fuzz/corpus/ufs/ufs-big.img -kf resources/ufs-big.img.zst

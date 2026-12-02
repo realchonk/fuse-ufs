@@ -17,7 +17,7 @@ fuse2rs = "0.1.2"
 # Technically the libfuse dependency is only needed on FreeBSD,
 # but because of https://github.com/rust-lang/cargo/issues/1197
 # we're forced to also take the dependency on Linux.
-fuser = { version = "0.16.0", features = [ "libfuse" ] }
+fuser = { version = "0.16.0", features = [ "libfuse", "abi-7-26" ] }
 libc = "0.2.176"
 log = "0.4.22"
 nix = "0.29.0"

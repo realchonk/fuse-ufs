@@ -3,6 +3,12 @@ use std::path::PathBuf;
 use clap::Parser;
 use clap_verbosity_flag::{Verbosity, WarnLevel};
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub enum Profile {
+	Ufs2,
+	Ps5,
+}
+
 #[derive(Parser)]
 #[command(version, about)]
 pub struct Cli {
@@ -10,8 +16,16 @@ pub struct Cli {
 	#[arg(short, long, value_delimiter(','))]
 	pub options: Vec<String>,
 
+	/// Filesystem dialect (PS5 writes are experimental; use disposable clones).
+	#[arg(long, value_enum, default_value = "ufs2")]
+	pub profile: Profile,
+
+	/// Ordered append cache size in MiB (default 128 on async writable mounts; 0 disables).
+	#[arg(long, value_parser = clap::value_parser!(u32).range(0..=128))]
+	pub writeback_mib: Option<u32>,
+
 	/// Path to the device
-	pub device: PathBuf,
+	pub device:     PathBuf,
 	/// Path to the mount point
 	pub mountpoint: PathBuf,
 

@@ -29,27 +29,6 @@ impl<R: Backend> Ufs<R> {
 		}
 	}
 
-	fn symlink_set(&mut self, inr: InodeNum, link: &OsStr) -> IoResult<()> {
-		let mut ino = self.read_inode(inr)?;
-		if ino.kind() != InodeType::Symlink {
-			return Err(err!(EINVAL));
-		}
-
-		assert_eq!(ino.blocks, 0);
-
-		let len = link.len();
-		if len < UFS_SLLEN {
-			let mut data = [0u8; UFS_SLLEN];
-			data[0..len].copy_from_slice(link.as_encoded_bytes());
-			ino.data = InodeData::Shortlink(data);
-		} else {
-			todo!("creating long symlinks");
-		}
-		ino.size = len as u64;
-		self.write_inode(inr, &ino)?;
-		Ok(())
-	}
-
 	pub fn symlink(
 		&mut self,
 		dinr: InodeNum,
@@ -58,9 +37,39 @@ impl<R: Backend> Ufs<R> {
 		uid: u32,
 		gid: u32,
 	) -> IoResult<InodeAttr> {
+		self.mutation("symlink", |fs| fs.symlink_inner(dinr, name, link, uid, gid))
+	}
+
+	fn symlink_inner(
+		&mut self,
+		dinr: InodeNum,
+		name: &OsStr,
+		link: &OsStr,
+		uid: u32,
+		gid: u32,
+	) -> IoResult<InodeAttr> {
 		self.assert_rw()?;
-		let attr = self.mknod(dinr, name, InodeType::Symlink, 0o777, uid, gid)?;
-		self.symlink_set(attr.inr, link)?;
-		Ok(attr)
+		self.dir_require_absent(dinr, name)?;
+		if link.len() >= UFS_SLLEN {
+			// Long symlink creation is not implemented; never expose an
+			// empty symlink or panic after creating its directory entry.
+			return Err(err!(EOPNOTSUPP));
+		}
+		let mut ino = Inode::new(
+			InodeType::Symlink,
+			0o777,
+			uid,
+			gid,
+			self.superblock.bsize as u32,
+		);
+		let mut data = [0; UFS_SLLEN];
+		data[..link.len()].copy_from_slice(link.as_encoded_bytes());
+		ino.data = InodeData::Shortlink(data);
+		ino.size = link.len() as u64;
+		let inr = self.inode_alloc(&mut ino)?;
+		if let Err(e) = self.dir_newlink(dinr, inr, name, InodeType::Symlink) {
+			return self.rollback_new_inode(inr, 1, e);
+		}
+		self.inode_attr(inr)
 	}
 }

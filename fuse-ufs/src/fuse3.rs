@@ -10,7 +10,21 @@ use rufs::{InodeAttr, InodeNum, InodeType};
 
 use crate::{consts::*, Fs};
 
+// The mounted image has one writer (this daemon). Let the kernel retain
+// attributes briefly, while keeping automatic data invalidation and the
+// existing writable-open cache policy for coherency.
 const MAX_CACHE: Duration = Duration::MAX;
+const RW_CACHE: Duration = Duration::from_secs(1);
+
+impl Fs {
+	fn attr_ttl(&self) -> Duration {
+		if self.ufs.write_enabled() {
+			RW_CACHE
+		} else {
+			MAX_CACHE
+		}
+	}
+}
 
 fn run<T>(f: impl FnOnce() -> IoResult<T>) -> Result<T, c_int> {
 	f().map_err(|e| {
@@ -32,13 +46,32 @@ fn transino(inr: u64) -> IoResult<InodeNum> {
 }
 
 impl Filesystem for Fs {
-	fn init(&mut self, _req: &Request<'_>, _config: &mut KernelConfig) -> Result<(), c_int> {
-		Ok(())
+	fn init(&mut self, _req: &Request<'_>, config: &mut KernelConfig) -> Result<(), c_int> {
+		#[cfg(target_os = "linux")]
+		if self.ufs.info().flags & 0x10 != 0 {
+			config
+				.add_capabilities(fuser::consts::FUSE_POSIX_ACL | fuser::consts::FUSE_DONT_MASK)
+				.map_err(|_| libc::EOPNOTSUPP)?;
+		}
+		// Revalidate cached pages against fresh size and mtime on writable
+		// mounts. Older kernels may not support this optional capability.
+		if self.ufs.write_enabled() {
+			let _ = config.add_capabilities(fuser::consts::FUSE_AUTO_INVAL_DATA);
+		}
+		run(|| self.ufs.begin_write_session())
 	}
 
 	fn destroy(&mut self) {
-		if let Err(e) = self.ufs.sync_all() {
-			log::error!("final filesystem sync failed: {e}");
+		match self.ufs.finish_write_session() {
+			Ok(()) => {
+				self.clean_shutdown
+					.store(true, std::sync::atomic::Ordering::Release)
+			}
+			Err(e) => {
+				log::error!(
+					"final filesystem synchronization failed; leaving filesystem dirty: {e}"
+				)
+			}
 		}
 	}
 
@@ -51,7 +84,7 @@ impl Filesystem for Fs {
 		_lock_owner: u64,
 		reply: ReplyEmpty,
 	) {
-		match run(|| self.ufs.sync_all()) {
+		match run(|| self.ufs.flush_pending()) {
 			Ok(()) => reply.ok(),
 			Err(e) => reply.error(e),
 		}
@@ -62,10 +95,16 @@ impl Filesystem for Fs {
 		_req: &Request<'_>,
 		_ino: u64,
 		_fh: u64,
-		_datasync: bool,
+		datasync: bool,
 		reply: ReplyEmpty,
 	) {
-		match run(|| self.ufs.sync_all()) {
+		match run(|| {
+			if datasync {
+				self.ufs.sync_data()
+			} else {
+				self.ufs.sync_all()
+			}
+		}) {
 			Ok(()) => reply.ok(),
 			Err(e) => reply.error(e),
 		}
@@ -76,10 +115,16 @@ impl Filesystem for Fs {
 		_req: &Request<'_>,
 		_ino: u64,
 		_fh: u64,
-		_datasync: bool,
+		datasync: bool,
 		reply: ReplyEmpty,
 	) {
-		match run(|| self.ufs.sync_all()) {
+		match run(|| {
+			if datasync {
+				self.ufs.sync_data()
+			} else {
+				self.ufs.sync_all()
+			}
+		}) {
 			Ok(()) => reply.ok(),
 			Err(e) => reply.error(e),
 		}
@@ -92,19 +137,70 @@ impl Filesystem for Fs {
 			Ok(st)
 		};
 		match run(f) {
-			Ok(x) => reply.attr(&MAX_CACHE, &x),
+			Ok(x) => reply.attr(&self.attr_ttl(), &x),
 			Err(e) => reply.error(e),
 		}
 	}
 
 	fn open(&mut self, _req: &Request<'_>, ino: u64, _flags: i32, reply: fuser::ReplyOpen) {
-		let _ino = transino(ino);
-		reply.opened(0, 0);
+		match run(|| {
+			let inr = transino(ino)?;
+			self.ufs.inode_attr(inr)?;
+			self.ufs.inode_pin(inr, 1);
+			Ok(())
+		}) {
+			Ok(()) => {
+				// The default open flags invalidate cached data on reopen.
+				// Do not request KEEP_CACHE on a writable image.
+				let flags = if self.ufs.write_enabled() {
+					0
+				} else {
+					fuser::consts::FOPEN_KEEP_CACHE
+				};
+				reply.opened(0, flags);
+			}
+			Err(e) => reply.error(e),
+		}
 	}
 
-	fn opendir(&mut self, _req: &Request<'_>, ino: u64, _flags: i32, reply: fuser::ReplyOpen) {
-		let _ino = transino(ino);
-		reply.opened(0, 0);
+	fn opendir(&mut self, req: &Request<'_>, ino: u64, flags: i32, reply: fuser::ReplyOpen) {
+		self.open(req, ino, flags, reply);
+	}
+
+	fn release(
+		&mut self,
+		_req: &Request<'_>,
+		ino: u64,
+		_fh: u64,
+		_flags: i32,
+		_lock_owner: Option<u64>,
+		_flush: bool,
+		reply: ReplyEmpty,
+	) {
+		match run(|| self.ufs.inode_unpin(transino(ino)?, 1)) {
+			Ok(()) => reply.ok(),
+			Err(e) => reply.error(e),
+		}
+	}
+
+	fn releasedir(
+		&mut self,
+		_req: &Request<'_>,
+		ino: u64,
+		_fh: u64,
+		_flags: i32,
+		reply: ReplyEmpty,
+	) {
+		match run(|| self.ufs.inode_unpin(transino(ino)?, 1)) {
+			Ok(()) => reply.ok(),
+			Err(e) => reply.error(e),
+		}
+	}
+
+	fn forget(&mut self, _req: &Request<'_>, ino: u64, nlookup: u64) {
+		if let Err(e) = transino(ino).and_then(|inr| self.ufs.inode_unpin(inr, nlookup)) {
+			log::error!("forget inode {ino}: {e}");
+		}
 	}
 
 	// Stateless enumeration: resume after the last returned entry cookie.
@@ -136,6 +232,7 @@ impl Filesystem for Fs {
 				}
 				None
 			})?;
+			self.record_access(inr)?;
 
 			Ok(())
 		};
@@ -150,11 +247,12 @@ impl Filesystem for Fs {
 			let pinr = transino(pinr)?;
 			let inr = self.ufs.dir_lookup(pinr, name)?;
 			let st = self.ufs.inode_attr(inr)?;
+			self.ufs.inode_pin(inr, 1);
 			Ok::<_, IoError>((st.gen, st.into()))
 		};
 
 		match f() {
-			Ok((gen, st)) => reply.entry(&Duration::ZERO, &st, gen.into()),
+			Ok((gen, st)) => reply.entry(&self.attr_ttl(), &st, gen.into()),
 			Err(e) => {
 				if e.kind() != ErrorKind::NotFound {
 					log::error!("Error: {e}");
@@ -178,8 +276,11 @@ impl Filesystem for Fs {
 		let f = || {
 			let inr = transino(inr)?;
 			let mut buffer = vec![0u8; size as usize];
-			let n = self.ufs.inode_read(inr, offset as u64, &mut buffer)?;
-			buffer.shrink_to(n);
+			let offset = u64::try_from(offset).map_err(|_| err!(EINVAL))?;
+			let n = self
+				.ufs
+				.inode_read_with_access(inr, offset, &mut buffer, self.atime)?;
+			buffer.truncate(n);
 			Ok(buffer)
 		};
 
@@ -197,13 +298,21 @@ impl Filesystem for Fs {
 		offset: i64,
 		data: &[u8],
 		_write_flags: u32,
-		_flags: i32,
+		flags: i32,
 		_lock_owner: Option<u64>,
 		reply: fuser::ReplyWrite,
 	) {
 		let f = || {
 			let inr = transino(inr)?;
-			self.ufs.inode_write(inr, offset as u64, data)
+			let written = self.ufs.inode_write(
+				inr,
+				u64::try_from(offset).map_err(|_| err!(EINVAL))?,
+				data,
+			)?;
+			if flags & (libc::O_SYNC | libc::O_DSYNC) != 0 {
+				self.ufs.sync_all()?;
+			}
+			Ok(written)
 		};
 
 		match run(f) {
@@ -229,7 +338,9 @@ impl Filesystem for Fs {
 	fn readlink(&mut self, _req: &Request<'_>, inr: u64, reply: fuser::ReplyData) {
 		let f = || {
 			let inr = transino(inr)?;
-			self.ufs.symlink_read(inr)
+			let target = self.ufs.symlink_read(inr)?;
+			self.record_access(inr)?;
+			Ok(target)
 		};
 		match run(f) {
 			Ok(x) => reply.data(&x),
@@ -316,9 +427,12 @@ impl Filesystem for Fs {
 			if position != 0 {
 				return Err(err!(EINVAL));
 			}
-			// The native mutation API currently supports only user attributes.
-			// Linux ACLs need translation and enforcement; never accept opaque ACL blobs.
-			if !name.as_encoded_bytes().starts_with(b"user.") {
+			let acl = cfg!(target_os = "linux") &&
+				matches!(
+					name.as_encoded_bytes(),
+					b"system.posix_acl_access" | b"system.posix_acl_default"
+				);
+			if !acl && !name.as_encoded_bytes().starts_with(b"user.") {
 				return Err(err!(EOPNOTSUPP));
 			}
 			// Linux FUSE passes XATTR_CREATE=1, XATTR_REPLACE=2. On other
@@ -342,11 +456,19 @@ impl Filesystem for Fs {
 			};
 			let inr = transino(ino)?;
 			let attr = self.ufs.inode_attr(inr)?;
-			// Conservative owner/root check independent of mount options.
-			if req.uid() != 0 && (req.uid() != attr.uid || attr.perm & 0o200 == 0) {
+			// ACL changes are chmod-like: owner/root, not owner-write.
+			if req.uid() != 0 && (req.uid() != attr.uid || (!acl && attr.perm & 0o200 == 0)) {
 				return Err(err!(EACCES));
 			}
-			self.ufs.xattr_set(inr, name, value, create, replace)
+			if acl {
+				// This ABI lacks FUSE_SETXATTR_ACL_KILL_SGID. Without
+				// supplementary-group/capability information, conservatively
+				// clear setgid on non-root access ACL changes.
+				self.ufs
+					.acl_set(inr, name, value, create, replace, req.uid() != 0)
+			} else {
+				self.ufs.xattr_set(inr, name, value, create, replace)
+			}
 		};
 		match f() {
 			Ok(()) => reply.ok(),
@@ -359,12 +481,17 @@ impl Filesystem for Fs {
 			if !self.ufs.write_enabled() {
 				return Err(err!(EROFS));
 			}
-			if !name.as_encoded_bytes().starts_with(b"user.") {
+			let acl = cfg!(target_os = "linux") &&
+				matches!(
+					name.as_encoded_bytes(),
+					b"system.posix_acl_access" | b"system.posix_acl_default"
+				);
+			if !acl && !name.as_encoded_bytes().starts_with(b"user.") {
 				return Err(err!(EOPNOTSUPP));
 			}
 			let inr = transino(ino)?;
 			let attr = self.ufs.inode_attr(inr)?;
-			if req.uid() != 0 && (req.uid() != attr.uid || attr.perm & 0o200 == 0) {
+			if req.uid() != 0 && (req.uid() != attr.uid || (!acl && attr.perm & 0o200 == 0)) {
 				return Err(err!(EACCES));
 			}
 			self.ufs.xattr_remove(inr, name)
@@ -476,7 +603,7 @@ impl Filesystem for Fs {
 		};
 
 		match run(f) {
-			Ok(st) => reply.attr(&MAX_CACHE, &st.into()),
+			Ok(st) => reply.attr(&self.attr_ttl(), &st.into()),
 			Err(e) => reply.error(e),
 		}
 	}
@@ -505,19 +632,16 @@ impl Filesystem for Fs {
 			};
 			let perm = (mode & !S_IFMT) as u16;
 
-			let attr = self.ufs.mknod(
-				dinr,
-				name,
-				kind,
-				perm & !(umask as u16),
-				req.uid(),
-				req.gid(),
-			)?;
+			let perm = self.ufs.creation_permissions(dinr, perm, umask as u16)?;
+			let attr = self
+				.ufs
+				.mknod(dinr, name, kind, perm, req.uid(), req.gid())?;
+			self.ufs.inode_pin(attr.inr, 1);
 			Ok((attr.gen, attr))
 		};
 
 		match run(f) {
-			Ok((g, a)) => reply.entry(&MAX_CACHE, &a.into(), g.into()),
+			Ok((g, a)) => reply.entry(&self.attr_ttl(), &a.into(), g.into()),
 			Err(e) => reply.error(e),
 		}
 	}
@@ -546,19 +670,16 @@ impl Filesystem for Fs {
 			};
 			let perm = (mode & !S_IFMT) as u16;
 
-			let attr = self.ufs.mknod(
-				dinr,
-				name,
-				kind,
-				perm & !(umask as u16),
-				req.uid(),
-				req.gid(),
-			)?;
+			let perm = self.ufs.creation_permissions(dinr, perm, umask as u16)?;
+			let attr = self
+				.ufs
+				.mknod(dinr, name, kind, perm, req.uid(), req.gid())?;
+			self.ufs.inode_pin(attr.inr, 2);
 			Ok((attr.gen, attr))
 		};
 
 		match run(f) {
-			Ok((g, a)) => reply.created(&MAX_CACHE, &a.into(), g.into(), 0, 0),
+			Ok((g, a)) => reply.created(&self.attr_ttl(), &a.into(), g.into(), 0, 0),
 			Err(e) => reply.error(e),
 		}
 	}
@@ -576,11 +697,12 @@ impl Filesystem for Fs {
 			let attr =
 				self.ufs
 					.symlink(dinr, link_name, target.as_os_str(), req.uid(), req.gid())?;
+			self.ufs.inode_pin(attr.inr, 1);
 			Ok((attr.gen, attr))
 		};
 
 		match run(f) {
-			Ok((g, a)) => reply.entry(&MAX_CACHE, &a.into(), g.into()),
+			Ok((g, a)) => reply.entry(&self.attr_ttl(), &a.into(), g.into()),
 			Err(e) => reply.error(e),
 		}
 	}
@@ -596,15 +718,39 @@ impl Filesystem for Fs {
 	) {
 		let f = || {
 			let dinr = transino(parent)?;
-			let perm = mode & !S_IFMT & !umask;
-			let attr = self
-				.ufs
-				.mkdir(dinr, name, perm as u16, req.uid(), req.gid())?;
+			let perm =
+				self.ufs
+					.creation_permissions(dinr, (mode & !S_IFMT) as u16, umask as u16)?;
+			let attr = self.ufs.mkdir(dinr, name, perm, req.uid(), req.gid())?;
+			self.ufs.inode_pin(attr.inr, 1);
 			Ok((attr.gen, attr))
 		};
 
 		match run(f) {
-			Ok((g, a)) => reply.entry(&MAX_CACHE, &a.into(), g.into()),
+			Ok((g, a)) => reply.entry(&self.attr_ttl(), &a.into(), g.into()),
+			Err(e) => reply.error(e),
+		}
+	}
+
+	fn link(
+		&mut self,
+		_req: &Request<'_>,
+		ino: u64,
+		newparent: u64,
+		newname: &OsStr,
+		reply: fuser::ReplyEntry,
+	) {
+		match run(|| {
+			let attr = self
+				.ufs
+				.link(transino(ino)?, transino(newparent)?, newname)?;
+			self.ufs.inode_pin(attr.inr, 1);
+			Ok(attr)
+		}) {
+			Ok(attr) => {
+				let gen = attr.gen;
+				reply.entry(&self.attr_ttl(), &attr.into(), gen.into());
+			}
 			Err(e) => reply.error(e),
 		}
 	}
@@ -627,8 +773,10 @@ impl Filesystem for Fs {
 				if #[cfg(target_os = "linux")] {
 					use libc::RENAME_NOREPLACE;
 
-					let replace = (flags & RENAME_NOREPLACE) !=
-						RENAME_NOREPLACE;
+					if flags & !RENAME_NOREPLACE != 0 {
+						return Err(err!(EOPNOTSUPP));
+					}
+					let replace = flags & RENAME_NOREPLACE == 0;
 				} else {
 					let replace = true;
 				}

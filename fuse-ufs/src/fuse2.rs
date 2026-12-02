@@ -59,6 +59,7 @@ impl Filesystem for Fs {
 				Some(())
 			}
 		})?;
+		self.record_access(pinr)?;
 
 		Ok(())
 	}
@@ -73,6 +74,9 @@ impl Filesystem for Fs {
 	) -> Result<usize> {
 		let inr = self.lookup(path)?;
 		let num = self.ufs.inode_read(inr, off, buf)?;
+		if num != 0 {
+			self.record_access(inr)?;
+		}
 		Ok(num)
 	}
 
@@ -92,6 +96,7 @@ impl Filesystem for Fs {
 	fn readlink(&mut self, _req: &Request, path: &Path, buf: &mut [u8]) -> Result<()> {
 		let inr = self.lookup(path)?;
 		let link = self.ufs.symlink_read(inr)?;
+		self.record_access(inr)?;
 
 		let mut len = link.len();
 
@@ -114,13 +119,13 @@ impl Filesystem for Fs {
 		let info = self.ufs.info();
 
 		Ok(Statfs {
-			bsize: info.bsize,
+			bsize:  info.bsize,
 			frsize: info.fsize,
 			blocks: info.blocks,
-			bfree: info.bfree,
+			bfree:  info.bfree,
 			bavail: info.bfree,
-			files: info.files,
-			ffree: info.ffree,
+			files:  info.files,
+			ffree:  info.ffree,
 			favail: info.ffree,
 		})
 	}

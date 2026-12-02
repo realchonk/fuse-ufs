@@ -13,45 +13,77 @@ impl<R: Backend> Ufs<R> {
 	}
 
 	/// Read data from an inode.
-	pub fn inode_read(
+	pub fn inode_read(&mut self, inr: InodeNum, offset: u64, buffer: &mut [u8]) -> IoResult<usize> {
+		self.inode_read_with_access(inr, offset, buffer, None)
+	}
+
+	/// FUSE reads can evaluate relatime using the inode already resolved
+	/// for the data read. None means noatime; Some(true) is strict atime.
+	pub fn inode_read_with_access(
 		&mut self,
 		inr: InodeNum,
 		mut offset: u64,
 		buffer: &mut [u8],
+		access: Option<bool>,
 	) -> IoResult<usize> {
 		log::trace!("inode_read({inr}, {offset}, {})", buffer.len());
-		let mut blockbuf = vec![0u8; self.superblock.bsize as usize];
 		let ino = self.read_inode(inr)?;
 		if offset >= ino.size || !ino.has_data() {
 			return Ok(0);
 		}
 
-		let mut boff = 0;
+		let fs = self.superblock.fsize as u64;
+		let mut boff = 0usize;
 		let len = (buffer.len() as u64).min(ino.size - offset);
 		let end = offset + len;
-
+		// Accumulate adjacent physical spans within this request. Resolve
+		// every block separately so holes, reserved extents and indirect
+		// boundaries retain their existing validation and EOF semantics.
+		let mut run: Option<(u64, usize)> = None;
 		while offset < end {
 			let block = self.inode_find_block(inr, &ino, offset)?;
 			let num = (block.size - block.off).min(end - offset);
-
-			self.inode_read_block(
-				inr,
-				&ino,
-				block.blkidx,
-				&mut blockbuf[0..(block.size as usize)],
-			)?;
-			let off = block.off as usize;
-			buffer[boff..(boff + num as usize)]
-				.copy_from_slice(&blockbuf[off..(off + num as usize)]);
-
+			let physical = self
+				.inode_resolve_block(inr, &ino, block.blkidx)?
+				.map(|bno| bno.get() * fs + block.off);
+			if let Some((start, out)) = run {
+				if physical != start.checked_add((boff - out) as u64) {
+					self.file.read_extent_at(start, &mut buffer[out..boff])?;
+					run = None;
+				}
+			}
+			if let Some(pos) = physical {
+				if run.is_none() {
+					run = Some((pos, boff));
+				}
+			} else {
+				buffer[boff..boff + num as usize].fill(0);
+			}
 			offset += num;
 			boff += num as usize;
 		}
-
+		if let Some((start, out)) = run {
+			self.file.read_extent_at(start, &mut buffer[out..boff])?;
+		}
+		if let Some(strict) = access.filter(|_| boff != 0 && self.write_enabled()) {
+			self.inode_touch_access_loaded(inr, ino, strict)?;
+		}
 		Ok(boff)
 	}
 
-	pub fn inode_write(
+	pub fn inode_write(&mut self, inr: InodeNum, offset: u64, buffer: &[u8]) -> IoResult<usize> {
+		self.mutation_unfenced(|fs| {
+			if fs.file.inner().writeback_limit() != 0 {
+				if let Some(n) = fs.try_ordered_append(inr, offset, buffer)? {
+					return Ok(n);
+				}
+				fs.commit_pending_for("append_fallback")?;
+			}
+			fs.inode_write_inner(inr, offset, buffer)
+		})
+	}
+
+	fn inode_write_inner(
 		&mut self,
 		inr: InodeNum,
 		mut offset: u64,
@@ -65,41 +97,137 @@ impl<R: Backend> Ufs<R> {
 		if !ino.has_data() {
 			return Err(err!(EINVAL));
 		}
-		ino.size = ino.size.max(offset + buffer.len() as u64);
-		self.write_inode(inr, &ino)?;
+		if buffer.is_empty() {
+			return Ok(0);
+		}
+		let end = offset
+			.checked_add(buffer.len() as u64)
+			.ok_or_else(|| err!(EFBIG))?;
+		self.inode_check_size(end)?;
+		let old_size = ino.size;
+		let old_mtime = ino.mtime();
+		let old_ctime = ino.ctime();
+		if end > old_size {
+			if let Err(e) = self.inode_grow(inr, &mut ino, end) {
+				if e.raw_os_error() != Some(libc::ENOSPC) {
+					self.fail_write_session();
+				}
+				return Err(e);
+			}
+		}
 
 		let mut boff = 0;
-		let len = (buffer.len() as u64).min(ino.size - offset);
-		let end = offset + len;
-
 		while offset < end {
 			let block = self.inode_find_block(inr, &ino, offset)?;
 			let num = (block.size - block.off).min(end - offset);
 
-			// TODO: remove this read, if writing a full block
-			self.inode_read_block(
-				inr,
-				&ino,
-				block.blkidx,
-				&mut blockbuf[0..(block.size as usize)],
-			)?;
+			// Full indirect blocks can share the allocation dependency fence.
+			// Bound the batch by the requested bytes and EOF (not padding).
+			if block.off == 0 && num == self.superblock.bsize as u64 {
+				let n = self.inode_alloc_batch(inr, &mut ino, block.blkidx, &buffer[boff..])?;
+				if n != 0 {
+					offset += n as u64;
+					boff += n;
+					continue;
+				}
+			}
+
+			// A partial write preserves existing bytes, or starts from an
+			// all-zero buffer for a hole. A complete overwrite needs no read.
+			if block.off != 0 || num != block.size {
+				self.inode_read_block(
+					inr,
+					&ino,
+					block.blkidx,
+					&mut blockbuf[0..(block.size as usize)],
+				)?;
+			}
 
 			let off = block.off as usize;
 			blockbuf[off..(off + num as usize)]
 				.copy_from_slice(&buffer[boff..(boff + num as usize)]);
 
-			self.inode_write_block(
+			if let Err(e) = self.inode_write_block(
 				inr,
 				&mut ino,
 				block.blkidx,
 				&blockbuf[0..(block.size as usize)],
-			)?;
+			) {
+				if e.raw_os_error() != Some(libc::ENOSPC) {
+					self.fail_write_session();
+					return Err(e);
+				}
+				// Keep the original EOF or the last successfully written
+				// byte, whichever is larger. Detached indirect allocations
+				// have already been unwound by inode_alloc_block (#27).
+				let retained = if boff == 0 {
+					old_size
+				} else {
+					old_size.max(offset)
+				};
+				let rollback = (|| -> IoResult<()> {
+					if retained < ino.size {
+						self.inode_truncate(inr, retained)?;
+					}
+					let mut disk = self.read_inode(inr)?;
+					let now = std::time::SystemTime::now();
+					disk.set_mtime(if boff == 0 { old_mtime } else { now });
+					disk.set_ctime(if boff == 0 { old_ctime } else { now });
+					self.write_inode(inr, &disk)
+				})();
+				if let Err(rollback) = rollback {
+					self.fail_write_session();
+					return Err(rollback);
+				}
+				return if boff == 0 { Err(e) } else { Ok(boff) };
+			}
 
 			offset += num;
 			boff += num as usize;
 		}
 
+		let now = std::time::SystemTime::now();
+		ino.set_mtime(now);
+		ino.set_ctime(now);
+		self.write_inode(inr, &ino)?;
 		Ok(boff)
+	}
+
+	/// Record an externally visible access, not internal metadata reads.
+	/// Default to relatime to avoid rewriting an inode for every read.
+	pub fn inode_touch_access(&mut self, inr: InodeNum, strict: bool) -> IoResult<()> {
+		if !self.write_enabled() {
+			return Ok(());
+		}
+		let ino = self.read_inode(inr)?;
+		self.inode_touch_access_loaded(inr, ino, strict)
+	}
+
+	fn inode_touch_access_loaded(
+		&mut self,
+		inr: InodeNum,
+		mut ino: Inode,
+		strict: bool,
+	) -> IoResult<()> {
+		let now = std::time::SystemTime::now();
+		let atime = ino.atime();
+		if strict ||
+			atime <= ino.mtime() ||
+			atime <= ino.ctime() ||
+			now.duration_since(atime)
+				.is_ok_and(|age| age >= std::time::Duration::from_secs(86400))
+		{
+			// Only a real timestamp change conflicts with staged inode pages.
+			ino.set_atime(now);
+			self.mutation("atime_update", |fs| fs.write_inode(inr, &ino))?;
+		}
+		Ok(())
+	}
+
+	pub(super) fn inode_touch_change(&mut self, inr: InodeNum) -> IoResult<()> {
+		let mut ino = self.read_inode(inr)?;
+		ino.set_ctime(std::time::SystemTime::now());
+		self.write_inode(inr, &ino)
 	}
 
 	/// Copy data within a file.
@@ -164,7 +292,17 @@ impl<R: Backend> Ufs<R> {
 			return Err(err!(EIO));
 		}
 		let off = self.superblock.ino_to_fso(inr);
-		let ino: Inode = self.file.decode_at(off)?;
+		let ino: Inode = if self.checksummed(super::checkhash::CK_INODE) {
+			let mut bytes = [0; UFS_INOSZ];
+			self.file.read_at(off, &mut bytes)?;
+			let ino: Inode = Decoder::new(Cursor::new(&bytes[..]), self.file.config()).decode()?;
+			if ino.mode != 0 {
+				super::checkhash::verify(&bytes, super::checkhash::INODE_HASH_OFFSET, ino.ckhash)?;
+			}
+			ino
+		} else {
+			self.file.decode_at(off)?
+		};
 		let mode = ino.mode;
 
 		if (mode & S_IFMT) == 0 {
@@ -186,7 +324,15 @@ impl<R: Backend> Ufs<R> {
 		log::trace!("write_inode({inr});");
 		self.assert_rw()?;
 		let off = self.superblock.ino_to_fso(inr);
-		self.file.encode_at(off, &ino)?;
+		if self.checksummed(super::checkhash::CK_INODE) && ino.mode != 0 {
+			let config = self.file.config();
+			let mut bytes = [0; UFS_INOSZ];
+			Decoder::new(Cursor::new(&mut bytes[..]), config).encode(ino)?;
+			super::checkhash::install(&mut bytes, super::checkhash::INODE_HASH_OFFSET, config)?;
+			self.file.write_at(off, &bytes)?;
+		} else {
+			self.file.encode_at(off, &ino)?;
+		}
 		Ok(())
 	}
 
@@ -195,16 +341,36 @@ impl<R: Backend> Ufs<R> {
 		inr: InodeNum,
 		f: impl FnOnce(InodeAttr) -> InodeAttr,
 	) -> IoResult<InodeAttr> {
+		self.mutation("inode_modify", |fs| fs.inode_modify_inner(inr, f))
+	}
+
+	fn inode_modify_inner(
+		&mut self,
+		inr: InodeNum,
+		f: impl FnOnce(InodeAttr) -> InodeAttr,
+	) -> IoResult<InodeAttr> {
 		self.assert_rw()?;
 		let mut ino = self.read_inode(inr)?;
+		let old = ino.as_attr(inr);
 		let attr = f(ino.as_attr(inr));
+		let changed = attr.perm != old.perm ||
+			attr.uid != old.uid ||
+			attr.gid != old.gid ||
+			attr.atime != old.atime ||
+			attr.mtime != old.mtime ||
+			attr.btime != old.btime ||
+			attr.flags != old.flags;
 
 		ino.mode = (ino.mode & S_IFMT) | (attr.perm & !S_IFMT);
 		ino.uid = attr.uid;
 		ino.gid = attr.gid;
 		ino.set_atime(attr.atime);
 		ino.set_mtime(attr.mtime);
-		ino.set_ctime(attr.ctime);
+		ino.set_ctime(if changed && attr.ctime == old.ctime {
+			std::time::SystemTime::now()
+		} else {
+			attr.ctime
+		});
 		ino.set_btime(attr.btime);
 		ino.flags = attr.flags;
 
@@ -224,7 +390,8 @@ impl<R: Backend> Ufs<R> {
 		let size = self.inode_get_block_size(ino, blkidx)?;
 		match self.inode_resolve_block(inr, ino, blkidx)? {
 			Some(blkno) => {
-				self.file.read_at(blkno.get() * fs, &mut buf[0..size])?;
+				self.file
+					.read_extent_at(blkno.get() * fs, &mut buf[0..size])?;
 			}
 			None => buf.fill(0u8),
 		}
@@ -243,12 +410,12 @@ impl<R: Backend> Ufs<R> {
 		let fs = self.superblock.fsize as u64;
 		let size = self.inode_get_block_size(ino, blkidx)?;
 
-		let blkno = match self.inode_resolve_block(inr, ino, blkidx)? {
-			Some(blkno) => blkno,
-			None => self.inode_alloc_block(inr, ino, blkidx, size as u64)?.0,
-		};
-
-		self.file.write_at(blkno.get() * fs, &buf[0..size])?;
+		match self.inode_resolve_block(inr, ino, blkidx)? {
+			Some(blkno) => self.file.write_extent_at(blkno.get() * fs, &buf[..size])?,
+			None => {
+				self.inode_alloc_block(inr, ino, blkidx, &buf[..size])?;
+			}
+		}
 		Ok(())
 	}
 
@@ -269,14 +436,14 @@ impl<R: Backend> Ufs<R> {
 		let x = if offset < (bs * blocks) {
 			BlockInfo {
 				blkidx: offset / bs,
-				off: offset % bs,
-				size: bs,
+				off:    offset % bs,
+				size:   bs,
 			}
 		} else if frags != 0 && offset - bs * blocks < fs * frags {
 			BlockInfo {
 				blkidx: blocks,
-				off: offset % bs,
-				size: if blocks >= UFS_NDADDR as u64 {
+				off:    offset % bs,
+				size:   if blocks >= UFS_NDADDR as u64 {
 					bs
 				} else {
 					frags * fs
@@ -300,6 +467,18 @@ impl<R: Backend> Ufs<R> {
 			nd + pbp + (pbp * pbp),
 			nd + pbp + (pbp * pbp) + (pbp * pbp * pbp),
 		)
+	}
+
+	// The end of the triple-indirect range is exclusive. Reject growth
+	// beyond it before altering the inode or allocator metadata.
+	pub(super) fn inode_check_size(&self, size: u64) -> IoResult<()> {
+		let (_, _, _, limit) = self.inode_data_zones();
+		if size.div_ceil(self.superblock.bsize as u64) > limit ||
+			(self.superblock.maxfilesize != 0 && size > self.superblock.maxfilesize)
+		{
+			return Err(err!(EFBIG));
+		}
+		Ok(())
 	}
 
 	pub(super) fn decode_blkidx(&self, blkidx: u64) -> IoResult<InodeBlock> {
@@ -339,18 +518,13 @@ impl<R: Backend> Ufs<R> {
 		blkno: u64,
 	) -> IoResult<Option<NonZeroU64>> {
 		let sb = &self.superblock;
-		let bs = sb.bsize as u64;
 		let fs = sb.fsize as u64;
-		let frag = sb.frag as u64;
-		let su64 = size_of::<UfsDaddr>() as u64;
-		let pbp = bs / su64;
 
 		let InodeData::Blocks(InodeBlocks { direct, indirect }) = &ino.data else {
 			log::warn!("inode_resolve_block({inr}, {blkno}): inode doesn't have blocks");
 			return Err(err!(EIO));
 		};
 
-		let mut data = vec![0u64; pbp as usize];
 		let bno = match self.decode_blkidx(blkno)? {
 			InodeBlock::Direct(off) => NonZeroU64::new(direct[off] as u64),
 			InodeBlock::Indirect1(off) => {
@@ -359,8 +533,7 @@ impl<R: Backend> Ufs<R> {
 					return Ok(None);
 				}
 
-				self.read_pblock(self.check_blkno(inr, x1, frag)?, &mut data)?;
-				NonZeroU64::new(data[off])
+				NonZeroU64::new(self.read_pblock_entry(x1, off)?)
 			}
 			InodeBlock::Indirect2(high, low) => {
 				let x1 = indirect[1] as u64;
@@ -368,14 +541,12 @@ impl<R: Backend> Ufs<R> {
 					return Ok(None);
 				}
 
-				self.read_pblock(self.check_blkno(inr, x1, frag)?, &mut data)?;
-				let x2 = data[high];
+				let x2 = self.read_pblock_entry(x1, high)?;
 				if x2 == 0 {
 					return Ok(None);
 				}
 
-				self.read_pblock(self.check_blkno(inr, x2, frag)?, &mut data)?;
-				NonZeroU64::new(data[low])
+				NonZeroU64::new(self.read_pblock_entry(x2, low)?)
 			}
 			InodeBlock::Indirect3(high, mid, low) => {
 				let x1 = indirect[2] as u64;
@@ -383,20 +554,17 @@ impl<R: Backend> Ufs<R> {
 					return Ok(None);
 				}
 
-				self.read_pblock(self.check_blkno(inr, x1, frag)?, &mut data)?;
-				let x2 = data[high];
+				let x2 = self.read_pblock_entry(x1, high)?;
 				if x2 == 0 {
 					return Ok(None);
 				}
 
-				self.read_pblock(self.check_blkno(inr, x2, frag)?, &mut data)?;
-				let x3 = data[mid];
+				let x3 = self.read_pblock_entry(x2, mid)?;
 				if x3 == 0 {
 					return Ok(None);
 				}
 
-				self.read_pblock(self.check_blkno(inr, x3, frag)?, &mut data)?;
-				NonZeroU64::new(data[low])
+				NonZeroU64::new(self.read_pblock_entry(x3, low)?)
 			}
 		};
 
@@ -410,16 +578,11 @@ impl<R: Backend> Ufs<R> {
 	}
 
 	pub(super) fn check_blkno(&self, inr: InodeNum, bno: u64, frags: u64) -> IoResult<u64> {
-		let size = self.superblock.size as u64;
-		if bno < size && frags <= size - bno {
-			Ok(bno)
-		} else {
-			log::error!(
-				"inode {inr}: {frags} fragments at block {bno} are outside the file system \
-				 ({size} fragments)"
-			);
-			Err(err!(EIO))
+		if let Err(e) = self.check_data_extent(bno, frags) {
+			log::error!("inode {inr}: invalid physical extent {bno}+{frags}");
+			return Err(e);
 		}
+		Ok(bno)
 	}
 
 	pub(super) fn inode_get_block_size(&mut self, ino: &Inode, blkidx: u64) -> IoResult<usize> {
