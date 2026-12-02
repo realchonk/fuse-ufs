@@ -11,6 +11,33 @@ fn valid_free_extent(bno: u64, size: u64, fsize: u64, bsize: u64, frag: u64) -> 
 		&& bno % frag + size / fsize <= frag
 }
 
+// Histogram of maximal free runs in a partially free block; a completely
+// free block is accounted for in nbfree, not frsum.
+fn fragment_runs(bits: u8, width: usize) -> [u32; MAXFRAG] {
+	let mut out = [0u32; MAXFRAG];
+	let mut run = 0;
+	for i in 0..=width {
+		if i < width && bits & (1 << i) != 0 {
+			run += 1;
+		} else if run != 0 {
+			if run < width {
+				out[run] += 1;
+			}
+			run = 0;
+		}
+	}
+	out
+}
+
+#[cfg(test)]
+#[test]
+fn partial_fragment_runs() {
+	let a = fragment_runs(0b11111010, 8);
+	assert_eq!(a[1], 1);
+	assert_eq!(a[5], 1);
+	assert_eq!(fragment_runs(0xff, 8), [0; MAXFRAG]);
+}
+
 #[cfg(test)]
 #[test]
 fn fragment_address_alignment() {
@@ -161,8 +188,6 @@ impl<R: Backend> Ufs<R> {
 			return Err(err!(EIO));
 		}
 
-		// TODO: fragacct and cg.cg_frsum
-
 		if size == bsize {
 			if !self.cg_isfullblock(cgo, &cg, bno)? {
 				log::error!("freeing free block: cgi={cgi}, bno={bno}");
@@ -174,13 +199,27 @@ impl<R: Backend> Ufs<R> {
 			cg.cs.nbfree += 1;
 			self.update_sb(|sb| sb.cstotal.nbfree += 1)?;
 		} else {
-			// Validate every fragment before changing the bitmap.
-			for i in 0..nfrag {
-				let bno = bno + i;
-				if self.cg_isfreefrag(cgo, &cg, bno)? {
-					log::error!("freeing free frag: cgi={cgi}, bno={bno}");
-					return Err(err!(EIO));
+			// Update the fragment-run histogram from the old and new bitmaps.
+			let width = frag as u64;
+			let start = bno / width * width;
+			let mut before = 0u8;
+			for i in 0..width {
+				if start + i < cg.ndblk as u64 && self.cg_isfreefrag(cgo, &cg, start + i)? {
+					before |= 1 << i;
 				}
+			}
+			let mask = (((1u16 << nfrag) - 1) << (bno % width)) as u8;
+			if before & mask != 0 {
+				return Err(err!(EIO));
+			}
+			let after = before | mask;
+			let old_runs = fragment_runs(before, width as usize);
+			let new_runs = fragment_runs(after, width as usize);
+			for i in 1..width as usize {
+				cg.frsum[i] = cg.frsum[i]
+					.checked_sub(old_runs[i])
+					.and_then(|n| n.checked_add(new_runs[i]))
+					.ok_or_else(|| err!(EIO))?;
 			}
 			for i in 0..nfrag {
 				self.cg_setfrag(cgo, &cg, bno + i, true)?;
@@ -219,7 +258,7 @@ impl<R: Backend> Ufs<R> {
 
 			let ndblk = cg.ndblk as u64;
 
-			for bno in (0..ndblk).filter(|bno| bno % frag == 0) {
+			for bno in (0..ndblk).filter(|bno| bno % frag == 0 && bno + frag <= ndblk) {
 				if !self.cg_isfreeblock(cgo, &cg, bno)? {
 					continue;
 				}
@@ -235,6 +274,22 @@ impl<R: Backend> Ufs<R> {
 		}
 
 		Err(err!(ENOSPC))
+	}
+
+	/// Allocate an exact fragment-rounded extent from a full free block.
+	/// Used by external attributes, whose final block may be a fragment.
+	pub(super) fn blk_alloc_extent(&mut self, size: u64) -> IoResult<NonZeroU64> {
+		self.assert_rw()?;
+		let bs = self.superblock.bsize as u64;
+		let fs = self.superblock.fsize as u64;
+		if size == 0 || size > bs || !size.is_multiple_of(fs) {
+			return Err(err!(EINVAL));
+		}
+		let bno = self.blk_alloc_full()?;
+		if size < bs {
+			self.blk_free(bno.get() + size / fs, bs - size)?;
+		}
+		Ok(bno)
 	}
 
 	pub(super) fn blk_alloc(&mut self, size: u64) -> IoResult<(NonZeroU64, u64)> {

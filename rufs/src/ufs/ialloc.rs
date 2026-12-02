@@ -238,6 +238,8 @@ impl<R: Backend> Ufs<R> {
 			self.inode_free_l3(&mut ino, blocks.indirect[2] as u64, &mut block)?;
 		}
 
+		self.xattr_free_extents(inr, &ino)?;
+
 		Ok(())
 	}
 

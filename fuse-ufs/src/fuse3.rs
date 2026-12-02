@@ -42,6 +42,21 @@ impl Filesystem for Fs {
 		}
 	}
 
+	// FUSE flush is invoked on close (possibly more than once per open).
+	fn flush(
+		&mut self,
+		_req: &Request<'_>,
+		_ino: u64,
+		_fh: u64,
+		_lock_owner: u64,
+		reply: ReplyEmpty,
+	) {
+		match run(|| self.ufs.sync_all()) {
+			Ok(()) => reply.ok(),
+			Err(e) => reply.error(e),
+		}
+	}
+
 	fn fsync(
 		&mut self,
 		_req: &Request<'_>,
@@ -240,7 +255,8 @@ impl Filesystem for Fs {
 		};
 
 		match run(f) {
-			Ok(R::Data(data)) => reply.data(&data),
+			Ok(R::Data(data)) if data.len() <= size as usize => reply.data(&data),
+			Ok(R::Data(_)) => reply.error(libc::ERANGE),
 			Ok(R::Len(len)) => reply.size(len),
 			Err(e) => reply.error(e),
 		}
@@ -280,6 +296,82 @@ impl Filesystem for Fs {
 			Ok(R::TooShort) => reply.error(libc::ERANGE),
 			Ok(R::Len(l)) => reply.size(l),
 			Err(e) => reply.error(e),
+		}
+	}
+
+	fn setxattr(
+		&mut self,
+		req: &Request<'_>,
+		ino: u64,
+		name: &OsStr,
+		value: &[u8],
+		flags: i32,
+		position: u32,
+		reply: ReplyEmpty,
+	) {
+		let mut f = || {
+			if !self.ufs.write_enabled() {
+				return Err(err!(EROFS));
+			}
+			if position != 0 {
+				return Err(err!(EINVAL));
+			}
+			// The native mutation API currently supports only user attributes.
+			// Linux ACLs need translation and enforcement; never accept opaque ACL blobs.
+			if !name.as_encoded_bytes().starts_with(b"user.") {
+				return Err(err!(EOPNOTSUPP));
+			}
+			// Linux FUSE passes XATTR_CREATE=1, XATTR_REPLACE=2. On other
+			// platforms do not assume flag compatibility.
+			#[cfg(target_os = "linux")]
+			let (create, replace) = {
+				if flags & !(libc::XATTR_CREATE | libc::XATTR_REPLACE) != 0 {
+					return Err(err!(EINVAL));
+				}
+				(
+					flags & libc::XATTR_CREATE != 0,
+					flags & libc::XATTR_REPLACE != 0,
+				)
+			};
+			#[cfg(not(target_os = "linux"))]
+			let (create, replace) = {
+				if flags != 0 {
+					return Err(err!(EOPNOTSUPP));
+				}
+				(false, false)
+			};
+			let inr = transino(ino)?;
+			let attr = self.ufs.inode_attr(inr)?;
+			// Conservative owner/root check independent of mount options.
+			if req.uid() != 0 && (req.uid() != attr.uid || attr.perm & 0o200 == 0) {
+				return Err(err!(EACCES));
+			}
+			self.ufs.xattr_set(inr, name, value, create, replace)
+		};
+		match f() {
+			Ok(()) => reply.ok(),
+			Err(e) => reply.error(e.raw_os_error().unwrap_or(libc::EIO)),
+		}
+	}
+
+	fn removexattr(&mut self, req: &Request<'_>, ino: u64, name: &OsStr, reply: ReplyEmpty) {
+		let mut f = || {
+			if !self.ufs.write_enabled() {
+				return Err(err!(EROFS));
+			}
+			if !name.as_encoded_bytes().starts_with(b"user.") {
+				return Err(err!(EOPNOTSUPP));
+			}
+			let inr = transino(ino)?;
+			let attr = self.ufs.inode_attr(inr)?;
+			if req.uid() != 0 && (req.uid() != attr.uid || attr.perm & 0o200 == 0) {
+				return Err(err!(EACCES));
+			}
+			self.ufs.xattr_remove(inr, name)
+		};
+		match f() {
+			Ok(()) => reply.ok(),
+			Err(e) => reply.error(e.raw_os_error().unwrap_or(libc::EIO)),
 		}
 	}
 
