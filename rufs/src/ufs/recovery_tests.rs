@@ -507,3 +507,51 @@ fn relatime_noop_read_does_not_commit_unrelated_append() {
 		assert_ne!(ufs.file.inner().write_epoch(), generation);
 	}
 }
+
+#[cfg(unix)]
+#[test]
+fn async_threshold_pipeline_drains_on_sync_and_conflicting_truncate() {
+	for config in [Config::little(), Config::big()] {
+		let (sb, img, _) = fixture(config);
+		let bs = sb.bsize as usize;
+		let offset = UFS_NDADDR as u64 * bs as u64;
+		let inr = InodeNum::ROOT;
+		let mut file = tempfile::NamedTempFile::new().unwrap();
+		file.write_all(&img).unwrap();
+		file.as_file().sync_all().unwrap();
+		let mut ufs = Ufs::open(file.path(), true).unwrap();
+		ufs.set_writeback_limit(2 * bs).unwrap();
+		ufs.enable_async_writeback().unwrap();
+		ufs.begin_write_session().unwrap();
+		for n in 1..=7u8 {
+			let off = offset + u64::from(n - 1) * bs as u64;
+			assert_eq!(ufs.inode_write(inr, off, &vec![n; bs]).unwrap(), bs);
+			// Read after every write, including across frozen and active epochs.
+			let mut data = vec![0; usize::from(n) * bs];
+			assert_eq!(ufs.inode_read(inr, offset, &mut data).unwrap(), data.len());
+			for (idx, chunk) in data.chunks(bs).enumerate() {
+				assert!(chunk.iter().all(|&v| v == (idx + 1) as u8));
+			}
+		}
+		assert!(ufs.file.inner().has_staged_writes());
+		ufs.sync_all().unwrap();
+		assert!(!ufs.file.inner().has_staged_writes());
+		let mut ro = Ufs::open(file.path(), false).unwrap();
+		let mut data = vec![0; 7 * bs];
+		assert_eq!(ro.inode_read(inr, offset, &mut data).unwrap(), data.len());
+		for (idx, chunk) in data.chunks(bs).enumerate() {
+			assert!(chunk.iter().all(|&v| v == (idx + 1) as u8));
+		}
+		drop(ro);
+		for n in 8..=10u8 {
+			let off = offset + u64::from(n - 1) * bs as u64;
+			ufs.inode_write(inr, off, &vec![n; bs]).unwrap();
+		}
+		assert!(ufs.file.inner().has_staged_writes());
+		ufs.inode_truncate(inr, 0).unwrap();
+		assert!(!ufs.file.inner().has_staged_writes());
+		assert_eq!(ufs.superblock.cstotal.nbfree, 24);
+		ufs.finish_write_session().unwrap();
+		assert!(Ufs::open(file.path(), false).unwrap().info().clean);
+	}
+}

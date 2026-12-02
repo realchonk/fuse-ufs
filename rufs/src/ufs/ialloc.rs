@@ -985,7 +985,7 @@ impl<R: Backend> Ufs<R> {
 		ino.set_ctime(now);
 		self.write_inode(inr, &ino)?;
 		if self.file.inner().staged_bytes() >= self.file.inner().writeback_limit() {
-			self.commit_pending_for("threshold")?;
+			self.submit_threshold()?;
 		}
 		Ok(Some(written))
 	}

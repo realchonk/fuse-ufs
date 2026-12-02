@@ -95,7 +95,12 @@ fn main() -> Result<()> {
 	}
 	ufs.set_writeback_limit(writeback_mib as usize * 1024 * 1024)?;
 	if writeback_mib != 0 {
-		log::warn!("experimental ordered append cache: {writeback_mib} MiB");
+		#[cfg(unix)]
+		if !cli.sync_writeback {
+			ufs.enable_async_writeback()?;
+		}
+		let pipelined = cfg!(unix) && !cli.sync_writeback;
+		log::warn!("experimental ordered append cache: {writeback_mib} MiB per epoch, pipelined={pipelined}");
 	}
 	let fs = Fs {
 		ufs,

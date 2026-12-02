@@ -24,6 +24,10 @@ pub struct Cli {
 	#[arg(long, value_parser = clap::value_parser!(u32).range(0..=128))]
 	pub writeback_mib: Option<u32>,
 
+	/// Use synchronous ordered epoch commits instead of the background writer (A/B testing).
+	#[arg(long)]
+	pub sync_writeback: bool,
+
 	/// Path to the device
 	pub device:     PathBuf,
 	/// Path to the mount point

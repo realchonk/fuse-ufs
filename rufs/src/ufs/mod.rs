@@ -126,6 +126,15 @@ impl Ufs<File> {
 		Self::new_with_profile(file, profile)
 	}
 
+	/// Opt into pipelined threshold commits before beginning a write session.
+	#[cfg(unix)]
+	pub fn enable_async_writeback(&mut self) -> IoResult<()> {
+		if self.session.get() != WriteSession::Idle || self.file.inner().writeback_limit() == 0 {
+			return Err(err!(EINVAL));
+		}
+		self.file.inner_mut().enable_async_writeback()
+	}
+
 	/// Durably synchronize the entire backing filesystem device.
 	/// Ordinary sync must never mark an active filesystem clean.
 	pub fn sync_all(&mut self) -> IoResult<()> {
@@ -378,19 +387,38 @@ impl<R: Backend> Ufs<R> {
 		if self.session.get() == WriteSession::Failed {
 			return Err(err!(EIO));
 		}
-		let bytes = self.file.inner().staged_bytes();
-		let limit = self.file.inner().writeback_limit();
-		let start = std::time::Instant::now();
-		let result = self.file.inner_mut().commit_staged();
-		log::info!(
-			"writeback_commit reason={reason} bytes={bytes} limit={limit} elapsed_ms={} success={}",
-			start.elapsed().as_millis(),
-			result.is_ok()
-		);
+		let result = (|| {
+			self.file.inner_mut().wait_inflight(reason)?;
+			let bytes = self.file.inner().staged_bytes();
+			let limit = self.file.inner().writeback_limit();
+			let start = std::time::Instant::now();
+			let result = self.file.inner_mut().commit_staged();
+			if bytes != 0 {
+				log::info!(
+					"writeback_commit reason={reason} bytes={bytes} limit={limit} elapsed_ms={} success={}",
+					start.elapsed().as_millis(),
+					result.is_ok()
+				);
+			}
+			result
+		})();
 		if result.is_err() {
 			self.fail_write_session();
 		}
 		result
+	}
+
+	/// Threshold commits alone may run concurrently with preparation.
+	/// All other commit reasons remain synchronous drain points.
+	fn submit_threshold(&mut self) -> IoResult<()> {
+		match self.file.inner_mut().submit_staged() {
+			Ok(true) => Ok(()),
+			Ok(false) => self.commit_pending_for("threshold"),
+			Err(e) => {
+				self.fail_write_session();
+				Err(e)
+			}
+		}
 	}
 
 	fn mutation<T>(
