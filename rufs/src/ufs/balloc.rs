@@ -3,8 +3,12 @@ use crate::err;
 
 // Block addresses are in fragments, not bytes.
 fn valid_free_extent(bno: u64, size: u64, fsize: u64, bsize: u64, frag: u64) -> bool {
-	fsize != 0 && frag != 0 && size != 0 && size <= bsize
-		&& size.is_multiple_of(fsize) && bno % frag + size / fsize <= frag
+	fsize != 0
+		&& frag != 0
+		&& size != 0
+		&& size <= bsize
+		&& size.is_multiple_of(fsize)
+		&& bno % frag + size / fsize <= frag
 }
 
 #[cfg(test)]
@@ -152,7 +156,7 @@ impl<R: Backend> Ufs<R> {
 		let mut cg: CylGroup = self.file.decode_at(cgo)?;
 
 		let bno = bno % fpg;
-		if cg.magic != CG_MAGIC || cg.ndblk < 0 || bno + nfrag > cg.ndblk as u64 {
+		if cg.magic != CG_MAGIC || bno + nfrag > cg.ndblk as u64 {
 			log::error!("invalid cylinder group or free extent: cgi={cgi}, bno={bno}");
 			return Err(err!(EIO));
 		}

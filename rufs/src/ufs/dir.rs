@@ -5,11 +5,11 @@ use crate::{err, InodeNum};
 
 #[derive(Debug, Clone, Copy)]
 struct Header {
-	inr:     InodeNum,
-	reclen:  u16,
-	dtype:   u8,
+	inr: InodeNum,
+	reclen: u16,
+	dtype: u8,
 	namelen: u8,
-	name:    [u8; UFS_MAXNAMELEN + 1],
+	name: [u8; UFS_MAXNAMELEN + 1],
 }
 
 impl Header {
@@ -45,10 +45,10 @@ impl Header {
 		let kind: u8 = file.decode()?;
 		let namelen: u8 = file.decode()?;
 		// The checks of fsck's dircheck().
-		if reclen < 8 ||
-			!reclen.is_multiple_of(4) ||
-			u64::from(reclen) > end - pos ||
-			(inr.get() != 0 && reclen < dirsiz(namelen))
+		if reclen < 8
+			|| !reclen.is_multiple_of(4)
+			|| u64::from(reclen) > end - pos
+			|| (inr.get() != 0 && reclen < dirsiz(namelen))
 		{
 			log::error!(
 				"Header::parse(): corrupt record at {pos}: inr={inr}, reclen={reclen}, \
@@ -177,19 +177,17 @@ fn readdir_block<T>(
 				continue;
 			}
 			// DT_UNKNOWN, or a d_type that is not defined: the inode knows.
-			None => {
-				match kind_of(hdr.inr) {
-					Ok(kind) => kind,
-					Err(e) if strict => return Err(e),
-					Err(e) => {
-						log::error!(
-							"readdir_block({inr}): skipping \"{}\": {e}",
-							hdr.name().escape_ascii()
-						);
-						continue;
-					}
+			None => match kind_of(hdr.inr) {
+				Ok(kind) => kind,
+				Err(e) if strict => return Err(e),
+				Err(e) => {
+					log::error!(
+						"readdir_block({inr}): skipping \"{}\": {e}",
+						hdr.name().escape_ascii()
+					);
+					continue;
 				}
-			}
+			},
 		};
 
 		let res = f(hdr.name(), hdr.inr, kind);
@@ -812,7 +810,7 @@ mod t {
 		let mut ino = Inode::new(InodeType::Directory, 0o755, 0, 0, 32768);
 		ino.size = size;
 		ino.data = InodeData::Blocks(InodeBlocks {
-			direct:   [56; UFS_NDADDR],
+			direct: [56; UFS_NDADDR],
 			indirect: [0; 3],
 		});
 		put_inode(&mut img, root, &ino);

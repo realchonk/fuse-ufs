@@ -80,7 +80,7 @@ pub struct Info {
 
 /// Berkley Unix (Fast) Filesystem v2
 pub struct Ufs<R: Backend> {
-	file:       Decoder<BlockReader<R>>,
+	file: Decoder<BlockReader<R>>,
 	superblock: Superblock,
 }
 
@@ -150,21 +150,21 @@ impl<R: Backend> Ufs<R> {
 		let cst = &sb.cstotal;
 		Info {
 			blocks: sb.dsize as u64,
-			bfree:  cst
+			bfree: cst
 				.nbfree
 				.saturating_mul(sb.frag as i64)
 				.saturating_add(cst.nffree)
 				.max(0) as u64,
-			files:  sb.ipg as u64 * sb.ncg as u64,
-			ffree:  cst.nifree.max(0) as u64,
-			bsize:  sb.bsize as u32,
-			fsize:  sb.fsize as u32,
-			frags:  sb.size as u64,
-			clean:  sb.clean != 0,
-			flags:  sb.flags as u32,
-			id:     [sb.id[0] as u32, sb.id[1] as u32],
-			label:  until_nul(&sb.volname),
-			fsmnt:  until_nul(&sb.fsmnt),
+			files: sb.ipg as u64 * sb.ncg as u64,
+			ffree: cst.nifree.max(0) as u64,
+			bsize: sb.bsize as u32,
+			fsize: sb.fsize as u32,
+			frags: sb.size as u64,
+			clean: sb.clean != 0,
+			flags: sb.flags as u32,
+			id: [sb.id[0] as u32, sb.id[1] as u32],
+			label: until_nul(&sb.volname),
+			fsmnt: until_nul(&sb.fsmnt),
 		}
 	}
 
@@ -273,10 +273,10 @@ impl<R: Backend> Ufs<R> {
 }
 
 fn check_name_is_legal(name: &[u8], allow_special: bool) -> IoResult<()> {
-	let x = name.contains(&b'/') ||
-		(name == b"." && !allow_special) ||
-		(name == b".." && !allow_special) ||
-		name.contains(&b'\0');
+	let x = name.contains(&b'/')
+		|| (name == b"." && !allow_special)
+		|| (name == b".." && !allow_special)
+		|| name.contains(&b'\0');
 
 	if x {
 		Err(err!(EINVAL))

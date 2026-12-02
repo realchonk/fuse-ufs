@@ -20,9 +20,9 @@ fn backend_err(e: io::Error) -> io::Error {
 pub struct BlockReader<T: Backend> {
 	inner: T,
 	block: Vec<u8>,
-	idx:   usize,
+	idx: usize,
 	dirty: bool,
-	rw:    bool,
+	rw: bool,
 	// After a failed backend write its cursor and on-disk contents are uncertain.
 	write_failed: bool,
 }
@@ -69,7 +69,9 @@ impl<T: Backend> BlockReader<T> {
 
 	fn check_write_state(&self) -> IoResult<()> {
 		if self.write_failed {
-			return Err(io::Error::other("filesystem backend write failed; remount required"));
+			return Err(io::Error::other(
+				"filesystem backend write failed; remount required",
+			));
 		}
 		Ok(())
 	}
@@ -399,11 +401,18 @@ mod t {
 
 	#[test]
 	fn partial_backend_write_is_fatal() {
-		let mut br = BlockReader::new(ShortWriter {
-			data: io::Cursor::new(vec![0; 1024]),
-			remaining: 128,
-		}, 512, true);
-		assert_eq!(br.write(&[7; 512]).unwrap_err().kind(), io::ErrorKind::WriteZero);
+		let mut br = BlockReader::new(
+			ShortWriter {
+				data: io::Cursor::new(vec![0; 1024]),
+				remaining: 128,
+			},
+			512,
+			true,
+		);
+		assert_eq!(
+			br.write(&[7; 512]).unwrap_err().kind(),
+			io::ErrorKind::WriteZero
+		);
 		assert!(br.dirty);
 		assert!(br.write_failed);
 		assert!(br.flush().is_err());

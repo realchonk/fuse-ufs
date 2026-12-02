@@ -269,14 +269,18 @@ impl<R: Backend> Ufs<R> {
 		let x = if offset < (bs * blocks) {
 			BlockInfo {
 				blkidx: offset / bs,
-				off:    offset % bs,
-				size:   bs,
+				off: offset % bs,
+				size: bs,
 			}
 		} else if frags != 0 && offset - bs * blocks < fs * frags {
 			BlockInfo {
 				blkidx: blocks,
-				off:    offset % bs,
-				size:   if blocks >= UFS_NDADDR as u64 { bs } else { frags * fs },
+				off: offset % bs,
+				size: if blocks >= UFS_NDADDR as u64 {
+					bs
+				} else {
+					frags * fs
+				},
 			}
 		} else {
 			log::error!("inode_find_block({inr}, {offset}): out of bounds");
@@ -426,7 +430,11 @@ impl<R: Backend> Ufs<R> {
 		let res = if blkidx < blocks {
 			bs as usize
 		} else if blkidx == blocks && frags != 0 {
-			if blkidx >= UFS_NDADDR as u64 { bs as usize } else { (fs * frags) as usize }
+			if blkidx >= UFS_NDADDR as u64 {
+				bs as usize
+			} else {
+				(fs * frags) as usize
+			}
 		} else {
 			log::error!("out of bounds: blkidx={blkidx}, blocks={blocks}, frags={frags}");
 			return Err(err!(EIO));
@@ -452,12 +460,20 @@ mod t {
 		let mut ufs = open(image(&sb)).unwrap();
 		let mut ino = Inode::new(InodeType::RegularFile, 0o644, 0, 0, bs as u32);
 		ino.size = bs + fs + 1;
-		assert_eq!(ufs.inode_get_block_size(&ino, 1).unwrap(), (2 * fs) as usize);
+		assert_eq!(
+			ufs.inode_get_block_size(&ino, 1).unwrap(),
+			(2 * fs) as usize
+		);
 		assert!(ufs.inode_get_block_size(&ino, 2).is_err());
 		let lbn = UFS_NDADDR as u64;
 		ino.size = lbn * bs + 1;
 		assert_eq!(ufs.inode_get_block_size(&ino, lbn).unwrap(), bs as usize);
-		assert_eq!(ufs.inode_find_block(InodeNum::ROOT, &ino, lbn * bs).unwrap().size, bs);
+		assert_eq!(
+			ufs.inode_find_block(InodeNum::ROOT, &ino, lbn * bs)
+				.unwrap()
+				.size,
+			bs
+		);
 		assert!(ufs.inode_get_block_size(&ino, lbn + 1).is_err());
 	}
 
