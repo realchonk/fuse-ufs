@@ -99,7 +99,7 @@ enum WriteSession {
 }
 
 /// On-disk filesystem dialect. Sony writes are experimental and require
-/// explicit selection; the extension's allocation table is not updated yet.
+/// explicit selection; eager allocation accounting is experimental.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Profile {
 	#[default]
@@ -110,6 +110,10 @@ pub enum Profile {
 /// Berkley Unix (Fast) Filesystem v2
 pub struct Ufs<R: Backend> {
 	profile:    Profile,
+	// Validated full-block extent owned by Sony's hidden inode 3.
+	ps5_table_fragment: Option<u64>,
+	// Dirty cylinder groups and changed-block event counts since checkpoint.
+	ps5_pending: std::collections::BTreeMap<u32, u64>,
 	session:    std::cell::Cell<WriteSession>,
 	pins:       std::collections::BTreeMap<InodeNum, u64>,
 	file:       Decoder<BlockReader<R>>,
@@ -241,9 +245,11 @@ impl Ufs<File> {
 		// Audit standard UFS2 accounting before publishing a clean marker.
 		self.check()?;
 		if self.profile == Profile::Ps5 {
-			log::warn!(
-				"standard UFS2 accounting audited; Sony allocation extension remains unmaintained"
-			);
+			if !self.ps5_pending.is_empty() {
+				return Err(err!(EIO));
+			}
+			self.inspect_ps5_extension()?;
+			log::warn!("standard accounting and Sony marker audited; eager policy remains experimental");
 		}
 		self.update_sb(|sb| sb.clean = 1)?;
 		self.sync_all()
@@ -319,6 +325,8 @@ impl<R: Backend> Ufs<R> {
 		}
 		let mut s = Self {
 			profile,
+			ps5_table_fragment: None,
+			ps5_pending: Default::default(),
 			file,
 			superblock,
 			pins: Default::default(),
@@ -334,7 +342,7 @@ impl<R: Backend> Ufs<R> {
 		if profile == Profile::Ps5 {
 			s.inspect_ps5_extension()?;
 			if s.write_enabled() {
-				log::warn!("EXPERIMENTAL Sony writes: inode 3 allocation summaries will become stale; use disposable clones only");
+				log::warn!("EXPERIMENTAL Sony writes: eager accounting for touched groups; use disposable clones only");
 			}
 		}
 		Ok(s)
@@ -381,7 +389,7 @@ impl<R: Backend> Ufs<R> {
 	}
 
 	fn commit_pending_for(&mut self, reason: &str) -> IoResult<()> {
-		if !self.file.inner().has_staged_writes() {
+		if !self.file.inner().has_staged_writes() && self.ps5_pending.is_empty() {
 			return Ok(());
 		}
 		if self.session.get() == WriteSession::Failed {
@@ -400,7 +408,8 @@ impl<R: Backend> Ufs<R> {
 					result.is_ok()
 				);
 			}
-			result
+			result?;
+			self.ps5_flush_accounting()
 		})();
 		if result.is_err() {
 			self.fail_write_session();
@@ -411,6 +420,11 @@ impl<R: Backend> Ufs<R> {
 	/// Threshold commits alone may run concurrently with preparation.
 	/// All other commit reasons remain synchronous drain points.
 	fn submit_threshold(&mut self) -> IoResult<()> {
+		// Sony checkpoints must include both marker copies. Do not let the
+		// asynchronous worker publish a standard-only epoch as completed.
+		if self.profile == Profile::Ps5 {
+			return self.commit_pending_for("sony-threshold");
+		}
 		match self.file.inner_mut().submit_staged() {
 			Ok(true) => Ok(()),
 			Ok(false) => self.commit_pending_for("threshold"),
@@ -711,6 +725,17 @@ impl<R: Backend> Ufs<R> {
 	// Data extents must fit a single physical block and cylinder group.
 	// This is also used for indirect tables and external attribute storage.
 	fn check_data_extent(&self, bno: u64, count: u64) -> IoResult<()> {
+		self.check_standard_data_extent(bno, count)?;
+		if let Some(table) = self.ps5_table_fragment {
+			if bno < table + 8 && table < bno + count {
+				log::error!("extent {bno}+{count} overlaps protected Sony allocation table");
+				return Err(err!(EIO));
+			}
+		}
+		Ok(())
+	}
+
+	fn check_standard_data_extent(&self, bno: u64, count: u64) -> IoResult<()> {
 		let sb = &self.superblock;
 		let size = sb.size as u64;
 		let frag = sb.frag as u64;
@@ -954,6 +979,8 @@ mod t {
 				.unwrap();
 			let mut ufs = Ufs {
 				profile:    Profile::Ufs2,
+				ps5_table_fragment: None,
+				ps5_pending: Default::default(),
 				session:    Default::default(),
 				file:       Decoder::new(BlockReader::new(Cursor::new(img), fs, true), config),
 				superblock: sb,
@@ -998,6 +1025,8 @@ mod t {
 				.unwrap();
 			let mut ufs = Ufs {
 				profile:    Profile::Ufs2,
+				ps5_table_fragment: None,
+				ps5_pending: Default::default(),
 				session:    Default::default(),
 				pins:       Default::default(),
 				file:       Decoder::new(BlockReader::new(Cursor::new(img), fs, true), config),
@@ -1072,6 +1101,8 @@ mod t {
 			file.rewind().unwrap();
 			let mut ufs = Ufs {
 				profile:    Profile::Ufs2,
+				ps5_table_fragment: None,
+				ps5_pending: Default::default(),
 				session:    Default::default(),
 				pins:       Default::default(),
 				file:       Decoder::new(BlockReader::new(file, fs, true), config),
@@ -1130,6 +1161,8 @@ mod t {
 			d.encode_at(summary, &cg.cs).unwrap();
 			let mut ufs = Ufs {
 				profile:    Profile::Ufs2,
+				ps5_table_fragment: None,
+				ps5_pending: Default::default(),
 				session:    Default::default(),
 				pins:       Default::default(),
 				file:       Decoder::new(
@@ -1188,6 +1221,24 @@ mod t {
 		] {
 			assert!(ufs.check_data_extent(start, len).is_ok(), "{start}+{len}");
 		}
+	}
+
+	#[test]
+	fn sony_extent_and_hidden_inode_are_protected() {
+		let mut ufs = open(image(&superblock())).unwrap();
+		let table = unsafe { InodeNum::new(3) };
+		assert!(ufs.ps5_check_ordinary_inode(table).is_ok());
+		assert!(ufs.check_data_extent(64, 8).is_ok());
+		ufs.profile = Profile::Ps5;
+		ufs.ps5_table_fragment = Some(64);
+		assert_eq!(ufs.ps5_check_ordinary_inode(table).unwrap_err().raw_os_error(), Some(libc::EPERM));
+		assert!(ufs.read_inode(table).is_err());
+		assert!(ufs.inode_write(table, 0, b"x").is_err());
+		for (start, count) in [(64, 8), (64, 1), (71, 1)] {
+			assert!(ufs.check_data_extent(start, count).is_err());
+		}
+		assert!(ufs.check_standard_data_extent(64, 8).is_ok());
+		assert!(ufs.check_data_extent(72, 8).is_ok());
 	}
 
 	#[test]

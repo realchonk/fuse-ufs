@@ -72,6 +72,7 @@ impl<R: Backend> Ufs<R> {
 	}
 
 	pub fn inode_write(&mut self, inr: InodeNum, offset: u64, buffer: &[u8]) -> IoResult<usize> {
+		self.ps5_check_ordinary_inode(inr)?;
 		self.mutation_unfenced(|fs| {
 			let mut done = 0;
 			if fs.file.inner().writeback_limit() != 0 {
@@ -303,6 +304,11 @@ impl<R: Backend> Ufs<R> {
 	}
 
 	pub(super) fn read_inode(&mut self, inr: InodeNum) -> IoResult<Inode> {
+		self.ps5_check_ordinary_inode(inr)?;
+		self.read_inode_raw(inr)
+	}
+
+	pub(super) fn read_inode_raw(&mut self, inr: InodeNum) -> IoResult<Inode> {
 		log::trace!("read_inode({inr});");
 		if inr.get64() >= self.superblock.ipg as u64 * self.superblock.ncg as u64 {
 			log::error!("invalid inode number {inr}");
@@ -339,6 +345,7 @@ impl<R: Backend> Ufs<R> {
 
 	pub(super) fn write_inode(&mut self, inr: InodeNum, ino: &Inode) -> IoResult<()> {
 		log::trace!("write_inode({inr});");
+		self.ps5_check_ordinary_inode(inr)?;
 		self.assert_rw()?;
 		let off = self.superblock.ino_to_fso(inr);
 		if self.checksummed(super::checkhash::CK_INODE) && ino.mode != 0 {

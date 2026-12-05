@@ -18,9 +18,10 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import ps5_dedup
 
 HERE = Path(__file__).resolve().parent
-LABEL = re.compile(r'S(?:[A-F]?\d+|[A-D]1\.[0-4]|E-baseline)\Z')
+LABEL = ps5_dedup.LABEL  # One label grammar for discovery, capture, pack and unpack.
 SUFFIX = '.summary.json.gz'
 
 
@@ -36,7 +37,7 @@ def command(args, **kwargs):
 def label_key(label):
     if label == 'SE-baseline':
         return ('SE', 0, -1)
-    match = re.fullmatch(r'(S[A-F]?)(\d+)(?:\.(\d+))?', label)
+    match = re.fullmatch(r'(S[A-H]?)(\d+)(?:\.(\d+))?', label)
     if match[3] is not None:
         return (match[1], int(match[2]), int(match[3]))
     return (match[1], 0, int(match[2]))
@@ -87,13 +88,15 @@ def discover(args, images):
     labels = set()
     for path in args.study_dir.glob('*' + SUFFIX):
         label = path.name[:-len(SUFFIX)]
-        if LABEL.fullmatch(label) and (label == 'SE-baseline' or label[1:2] in 'ABCDEF'):
+        if path.is_file() and LABEL.fullmatch(label):
             labels.add(label)
     if images:
         for path in args.image_dir.glob('s*-ps5.img'):
             label = path.name[:-len('-ps5.img')].upper()
-            if LABEL.fullmatch(label) and label[1:2] in 'ABCDEF':
+            if path.is_file() and LABEL.fullmatch(label):
                 labels.add(label)
+        if image_path(args, 'SE-baseline').is_file():
+            labels.add('SE-baseline')
     return sorted(labels, key=label_key)
 
 
@@ -101,6 +104,9 @@ def references(label, common_baseline=None):
     series, group, number = label_key(label)
     if label == 'SE-baseline':
         return []
+    if label == 'SF16':
+        # A restored SF1 image is not a native transition from SF15.
+        return [('--baseline', 'SF1')]
     if series in ('SE', 'SF'):
         baseline = 'SE-baseline'
         previous = (('SE-baseline' if series == 'SE' else 'SE1') if number == 0
@@ -150,6 +156,7 @@ def capture(args, states):
             pending.append(label)
     if not pending:
         return
+    require(args.mountpoint is not None, '--mountpoint is required for new captures; use a distinct path for each concurrent capture')
     require(os.environ.get('PS_DRIVE_KEY'), 'export PS_DRIVE_KEY before capture')
     for path in (args.psstorage, args.fuse, args.differential, args.evidence):
         require(path.is_file(), f'missing tool: {path}')
@@ -189,7 +196,9 @@ def capture(args, states):
                                  stdout=subprocess.PIPE,text=True).stdout.strip().split(',')
             require('ro' in mount_opts and 'rw' not in mount_opts, 'FUSE mount is not read-only')
             command(['sudo', sys.executable, args.differential, 'capture', mapper,
-                     '-o', args.study_dir / label, '--label', label, *opts])
+                     '-o', args.study_dir / label, '--label', label,
+                     '--unknown-byte-limit', args.unknown_byte_limit,
+                     *(['--full-inode-tables'] if args.full_inode_tables else []), *opts])
             require(completed(args, label), f'{label}: missing capture output')
             # Re-read local metadata only; validates every exported pointer hash.
             exporter.export_state(args.study_dir, label)
@@ -210,10 +219,19 @@ def load_evidence_module(path):
 def package(args, states):
     for label in states:
         require(completed(args, label), f'{label}: capture is missing')
-    destination = args.output or args.study_dir.parent / 'sony-experiments.tar.gz'
+    destination = args.output or args.study_dir.parent / ('sony-experiments-dedup.tar.zst' if args.dedup else 'sony-experiments.tar.gz')
     require(not destination.exists(), f'archive already exists: {destination}; choose -o a new name')
     destination.parent.mkdir(parents=True, exist_ok=True)
     exporter = load_evidence_module(args.evidence)
+    if args.dedup:
+        manifest = {'schema': 1, 'states': states,
+            'common_baseline': args.common_baseline,
+            'predecessors': {s: dict(references(s, args.common_baseline)).get('--previous') for s in states},
+            'notes': args.notes.read_text() if args.notes else None}
+        ps5_dedup.pack(destination, states, manifest,
+                       lambda label: load_summary(args, label),
+                       lambda label: exporter.export_state(args.study_dir, label))
+        return
     # Reuse the exact verified exporter, bypassing its older S<number>-only CLI.
     with tempfile.TemporaryDirectory(prefix='.ps5-experiments-', dir=destination.parent) as tmp:
         temp = Path(tmp)
@@ -246,20 +264,24 @@ def package(args, states):
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('action', choices=('capture', 'package', 'run', 'list'))
-    p.add_argument('states', nargs='*', help='explicit labels, e.g. SA0 SA1 SA2 SE-baseline; default discovers SA–SF')
+    p.add_argument('states', nargs='*', help='explicit labels, e.g. SA0 SA1 SA2 SE-baseline; default discovers S0–S9, SA–SH and SE-baseline (all valid labels)')
     p.add_argument('--device', type=Path, help='physical PS5 disk; capture one explicit state without a full image')
     p.add_argument('--common-baseline', help='existing exact restored 256 GB baseline label, e.g. S0 or SA0')
     p.add_argument('--image-dir', type=Path, default=Path('/mnt/devdrive'))
     p.add_argument('--study-dir', type=Path, default=Path('/mnt/devdrive/sony-study'))
-    p.add_argument('--mountpoint', type=Path, default=Path('/mnt/ps5-analysis'))
+    p.add_argument('--mountpoint', type=Path, help='explicit mount directory required for new captures; use a unique path per concurrent capture (no default)')
     p.add_argument('--psstorage', type=Path, default=Path.home() / 'other/ps-extended-storage/.venv/bin/psstorage')
     p.add_argument('--fuse', type=Path, default=HERE.parent / 'fuse-ufs-bin')
     p.add_argument('--differential', type=Path, default=HERE / 'ps5-differential.py')
     p.add_argument('--evidence', type=Path, default=HERE / 'ps5-allocation-evidence.py')
     p.add_argument('-o', '--output', type=Path, help='new archive filename')
+    p.add_argument('--dedup', action='store_true', help='deduplicate raw payload chunks across states; output .tar.zst (default) or .tar.gz')
     p.add_argument('--notes', type=Path, help='optional operation log to include in archive')
+    p.add_argument('--full-inode-tables', action='store_true', help='capture uninitialized inode blocks as well')
+    p.add_argument('--unknown-byte-limit', type=int, default=16*1024*1024, help='raw bytes per unknown category (-1 unlimited, 0 inventory only; default 16 MiB)')
     p.add_argument('--no-diff', action='store_true', help='capture independent summaries, without embedded diffs')
     args = p.parse_args()
+    require(args.unknown_byte_limit >= -1, 'unknown byte limit must be -1 or nonnegative')
     require(not args.device or (args.action == 'capture' and len(args.states) == 1), '--device requires capture and one explicit state')
     require(not args.common_baseline or LABEL.fullmatch(args.common_baseline), 'invalid shared baseline label')
     args.study_dir.mkdir(parents=True, exist_ok=True)

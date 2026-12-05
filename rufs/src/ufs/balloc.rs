@@ -705,6 +705,7 @@ impl<R: Backend> Ufs<R> {
 		}
 		self.file.encode_at(off, &(byte | (mask << shift)))?;
 		self.write_cg_accounting(cgi, &cg)?;
+		self.ps5_note_bitmap(cgi, 1)?;
 		self.update_sb(|sb| {
 			sb.cstotal.nbfree = nbfree;
 			sb.cstotal.nffree = nffree;
@@ -772,6 +773,7 @@ impl<R: Backend> Ufs<R> {
 				cg.cs.nbfree -= 1;
 				cg.rotor = bno as u32;
 				self.write_cg_accounting(i, &cg)?;
+				self.ps5_note_bitmap(i, 1)?;
 				self.superblock.cstotal.nbfree -= 1;
 				self.superblock.cgrotor = i as i32;
 				if persist {
@@ -895,6 +897,7 @@ impl<R: Backend> Ufs<R> {
 			cg.cs.nbfree -= count as i32;
 			cg.rotor = (local + (count as u64 - 1) * frag) as u32;
 			self.write_cg_accounting(i, &cg)?;
+			self.ps5_note_bitmap(i, count as u64)?;
 			self.superblock.cstotal.nbfree -= count as i64;
 			self.superblock.cgrotor = i as i32;
 			log::trace!("blk_alloc_run: CG{i} fragment {global}, {count} blocks");
@@ -972,6 +975,7 @@ impl<R: Backend> Ufs<R> {
 		}
 		cg.cs.nffree -= count as i32;
 		self.write_cg_accounting(cgi, &cg)?;
+		self.ps5_note_bitmap(cgi, 1)?;
 		self.update_sb(|sb| sb.cstotal.nffree -= count as i64)?;
 		Ok(true)
 	}
@@ -1074,6 +1078,8 @@ fn zeroed_indirect_block_has_no_length_prefix() {
 	// mount-time checks, which require unrelated cylinder-group metadata.
 	let mut ufs = Ufs {
 		profile:    Profile::Ufs2,
+		ps5_table_fragment: None,
+		ps5_pending: Default::default(),
 		session:    Default::default(),
 		pins:       Default::default(),
 		file:       Decoder::new(
@@ -1141,6 +1147,8 @@ mod reclamation_tests {
 		(
 			Ufs {
 				profile:    Profile::Ufs2,
+				ps5_table_fragment: None,
+				ps5_pending: Default::default(),
 				session:    Default::default(),
 				pins:       Default::default(),
 				file:       Decoder::new(
@@ -1332,6 +1340,8 @@ fn cluster_metadata_tracks_full_block_transitions() {
 		d.encode_at(sum + 12, &1u32).unwrap();
 		let mut ufs = Ufs {
 			profile:    Profile::Ufs2,
+			ps5_table_fragment: None,
+			ps5_pending: Default::default(),
 			session:    Default::default(),
 			pins:       Default::default(),
 			file:       Decoder::new(

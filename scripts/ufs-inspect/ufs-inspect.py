@@ -4,6 +4,7 @@ import argparse
 import collections
 import datetime
 import hashlib
+import metadata_coverage
 import json
 import os
 import stat
@@ -177,6 +178,7 @@ def snapshot(args):
         s=geometry(decode(primary,SB_SPEC,endian),src.size); s['_endian']=endian
         f,b,r=s['fsize'],s['bsize'],s['frag']; src.limit=s['size']*f
         w=Writer(out); issues=[]; counts=collections.Counter(); feature=s['metackhash']
+        coverage = metadata_coverage.Coverage(src, w, s, args) if args.expanded else None
         def issue(key,msg):
             counts['findings']+=1
             issues.append({'key':key,'message':msg}) if len(issues)<10000 else None
@@ -190,6 +192,7 @@ def snapshot(args):
         record_sb('sb/primary',SB_OFF,primary)
         w.record('reserved/prefix','reserved',0,src.read(0,SB_OFF))
         summary=src.read(s['csaddr']*f,s['cssize']); w.record('summary','summary',s['csaddr']*f,summary)
+        if coverage: coverage.initial()
         aggregate=[0]*4
         def inode_metadata(ino,off,raw):
             d=decode(raw,IN_SPEC,endian); key=f'inode/{ino}'; typ=d['mode']&0o170000
@@ -201,6 +204,7 @@ def snapshot(args):
                 d['inline_symlink_hex']=raw[112:112+min(d['size'],120)].hex()
             w.record(key,'inode',off,raw,d); counts['inodes']+=1
             if not d['mode'] or ino<2: return typ
+            if coverage: coverage.inode(ino,typ,d)
             if typ not in (0o100000,0o040000,0o120000): return typ
             seen=set(); data_count=0; storage=0; logical_blocks=ceil(d['size'],b)
             def valid_ptr(ptr,nbytes):
@@ -213,6 +217,7 @@ def snapshot(args):
                 # Traditional UFS2 fragments occur in direct blocks only.
                 allocated=ceil(logical,f)*f if lbn<12 else b
                 valid_ptr(ptr,allocated); storage+=allocated; data_count+=1
+                if coverage: coverage.data(ino, typ, d['size'], ptr, lbn, logical, allocated)
                 if typ==0o040000:
                     content=src.read(ptr*f,allocated); entries=[]; pos=0
                     while pos<logical:
@@ -221,12 +226,14 @@ def snapshot(args):
                         if reclen<8 or reclen%4 or pos+reclen>logical or pos//512!=(pos+reclen-1)//512 or (num and namelen>reclen-8):
                             issue(key,f'invalid directory record at {lbn*b+pos}'); break
                         entries.append({'offset':lbn*b+pos,'ino':num,'reclen':reclen,'type':dt,'name_hex':content[pos+8:pos+8+namelen].hex() if num else ''}); pos+=reclen
+                    if coverage: coverage.directory(ino,entries)
                     w.record(f'dir/{ino}/{lbn}','directory',ptr*f,content,{'entries':entries})
             def indirect(ptr,level,start):
                 nonlocal storage
                 if not ptr: return
                 if ptr in seen: raise ValueError(f'repeated/cyclic indirect block {ptr}')
                 valid_ptr(ptr,b); seen.add(ptr); storage+=b
+                if coverage: coverage.claim(ptr,b)
                 content=src.read(ptr*f,b)
                 w.record(f'indirect/{ino}/{level}/{start}','indirect',ptr*f,content,{'level':level,'logical_start':start})
                 stride=s['nindir']**(level-1)
@@ -248,6 +255,7 @@ def snapshot(args):
                         if not remaining: continue
                         if not p: raise ValueError('missing extended attribute block')
                         n=ceil(min(remaining,b),f)*f; valid_ptr(p,n); storage+=n
+                        if coverage: coverage.claim(p,n)
                         w.record(f'xattr/{ino}/{i}','xattr',p*f,src.read(p*f,n))
                 if storage//512!=d['blocks']: issue(key,f'di_blocks candidate mismatch: stored={d["blocks"]}, reconstructed={storage//512}')
                 counts['data_pointers']+=data_count
@@ -281,6 +289,7 @@ def snapshot(args):
             # Read only inode blocks containing allocated inodes; avoid multi-TB payload reads.
             selected=collections.defaultdict(list)
             for idx in allocated_bits(ib,s['ipg']): selected[idx//s['inopb']].append(idx)
+            if coverage: coverage.group(cg,c,raw,selected)
             for blk,indices in selected.items():
                 io=start+s['iblkno']*f+blk*b; ir=src.read(io,b)
                 for idx in indices:
@@ -293,11 +302,14 @@ def snapshot(args):
         for i,n in enumerate(COUNTS):
             if aggregate[i]!=s[n]: issue('sb/primary',f'{n}: superblock={s[n]}, aggregate CG={aggregate[i]}')
         if feature&~7: issue('sb/primary',f'checksum feature bits not evaluated: {feature&~7:#x}')
+        if coverage:
+            coverage_report = coverage.finish(counts['findings'])
         if src.read(SB_OFF,SB_LEN)!=primary: issue('acquisition','primary superblock changed during capture; snapshot may be inconsistent')
         report={'counts':dict(counts),'aggregate_cg':dict(zip(COUNTS,aggregate)),'findings':issues,'findings_truncated':counts['findings']>len(issues)}
+        if coverage: report['coverage']=coverage_report
         save_json(out/'verification.json',report)
         w.close(); n=w.n; w=None
-        save_json(out/'manifest.json',{'schema':VERSION,'complete':True,'source':str(args.source),'base':args.base,'utc':datetime.datetime.now(datetime.timezone.utc).isoformat(),'label':args.label,'firmware':args.firmware,'geometry':s,'record_count':n,'verification':dict(counts)})
+        save_json(out/'manifest.json',{'schema':VERSION,'complete':True,'source':str(args.source),'base':args.base,'utc':datetime.datetime.now(datetime.timezone.utc).isoformat(),'label':args.label,'firmware':args.firmware,'geometry':s,'record_count':n,'verification':dict(counts), **({'coverage':coverage_report} if coverage else {})})
         print(f'{out}: {n} records, {counts["findings"]} findings (not necessarily corruption)')
     finally:
         if w: w.close()
@@ -395,11 +407,12 @@ def diff(args):
 
 def main():
     p=argparse.ArgumentParser(description=__doc__); sp=p.add_subparsers(dest='cmd',required=True)
-    s=sp.add_parser('snapshot',help='capture metadata from offline decrypted UFS2'); s.add_argument('source'); s.add_argument('--output','-o',required=True); s.add_argument('--base',type=lambda n:int(n,0),default=0); s.add_argument('--label'); s.add_argument('--firmware'); s.set_defaults(fn=snapshot)
+    s=sp.add_parser('snapshot',help='capture metadata from offline decrypted UFS2'); s.add_argument('source'); s.add_argument('--output','-o',required=True); s.add_argument('--base',type=lambda n:int(n,0),default=0); s.add_argument('--label'); s.add_argument('--firmware'); s.add_argument('--expanded',action='store_true',help='capture reserved gaps, initialized inode tables, and candidate unexplained extents'); s.add_argument('--full-inode-tables',action='store_true',help='include all inode blocks, including uninitialized blocks'); s.add_argument('--unknown-byte-limit',type=int,default=16*1024*1024,help='raw bytes per unknown category (-1 unlimited, 0 inventory only; default 16 MiB)'); s.set_defaults(fn=snapshot)
     d=sp.add_parser('diff'); d.add_argument('before'); d.add_argument('after'); d.add_argument('--output','-o',help='write complete JSONL diff to a new file'); d.add_argument('--json',action='store_true',help='stream complete JSONL to stdout'); d.add_argument('--limit',type=int,default=20); d.add_argument('--ranges',type=int,default=32); d.set_defaults(fn=diff)
     v=sp.add_parser('verify'); v.add_argument('snapshot'); v.set_defaults(fn=verify)
     a=p.parse_args()
-    if getattr(a,'base',0)<0 or getattr(a,'ranges',1)<1: p.error('invalid offset or range limit')
+    if getattr(a,'base',0)<0 or getattr(a,'ranges',1)<1 or getattr(a,'unknown_byte_limit',0)<-1: p.error('invalid offset or range limit')
+    if getattr(a,'full_inode_tables',False): a.expanded=True
     try: return a.fn(a) or 0
     except (OSError,ValueError,KeyError,struct.error) as e:
         print(f'ufs-inspect: {e}',file=sys.stderr); return 2

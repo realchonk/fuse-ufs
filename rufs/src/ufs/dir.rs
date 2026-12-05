@@ -438,6 +438,7 @@ impl<R: Backend> Ufs<R> {
 				name.as_encoded_bytes(),
 				self.file.config(),
 			)? {
+				self.ps5_check_ordinary_inode(inr)?;
 				if has {
 					self.inode_write(dinr, pos, &block)?;
 				} else {
@@ -463,6 +464,7 @@ impl<R: Backend> Ufs<R> {
 		kind: InodeType,
 	) -> IoResult<()> {
 		log::trace!("dir_newlink({dinr}, {inr}, {name:?}, {kind:?});");
+		self.ps5_check_ordinary_inode(inr)?;
 		self.assert_rw()?;
 		let dino = self.read_inode(dinr)?;
 		dino.assert_dir()?;

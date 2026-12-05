@@ -78,6 +78,8 @@ fn seeded_sparse_mutations_match_byte_model() {
 			let inr = InodeNum::ROOT;
 			let mut ufs = Ufs {
 				profile:    Profile::Ufs2,
+				ps5_table_fragment: None,
+				ps5_pending: Default::default(),
 				session:    Default::default(),
 				pins:       Default::default(),
 				file:       Decoder::new(BlockReader::new(Cursor::new(img), fs, true), config),
@@ -193,6 +195,8 @@ fn injected_write_failures_poison_session_and_preserve_dirty_marker() {
 				.unwrap();
 			let mut ufs = Ufs {
 				profile:    Profile::Ufs2,
+				ps5_table_fragment: None,
+				ps5_pending: Default::default(),
 				session:    Cell::new(WriteSession::Active),
 				pins:       Default::default(),
 				file:       Decoder::new(BlockReader::new(disk, fs, true), config),
@@ -230,6 +234,8 @@ fn batched_indirect_writes_preserve_data_and_enospc_prefix() {
 		let inr = InodeNum::ROOT;
 		let mut ufs = Ufs {
 			profile:    Profile::Ufs2,
+			ps5_table_fragment: None,
+			ps5_pending: Default::default(),
 			session:    Default::default(),
 			pins:       Default::default(),
 			file:       Decoder::new(BlockReader::new(Cursor::new(img), fs, true), config),
@@ -270,6 +276,8 @@ fn ordered_append_spans_requests_and_is_visible_before_commit() {
 		};
 		let mut ufs = Ufs {
 			profile:    Profile::Ufs2,
+			ps5_table_fragment: None,
+			ps5_pending: Default::default(),
 			session:    Default::default(),
 			pins:       Default::default(),
 			file:       Decoder::new(BlockReader::new(disk, fs, true), config),
@@ -375,6 +383,8 @@ fn contiguous_allocator_prefers_run_over_isolated_block() {
 			.unwrap();
 		let mut ufs = Ufs {
 			profile:    Profile::Ufs2,
+			ps5_table_fragment: None,
+			ps5_pending: Default::default(),
 			session:    Default::default(),
 			pins:       Default::default(),
 			file:       Decoder::new(BlockReader::new(Cursor::new(img), fs, true), config),
@@ -412,6 +422,8 @@ fn coalesced_reads_preserve_holes_partial_eof_and_indirect_boundaries() {
 		let direct_end = UFS_NDADDR * bs;
 		let mut ufs = Ufs {
 			profile:    Profile::Ufs2,
+			ps5_table_fragment: None,
+			ps5_pending: Default::default(),
 			session:    Default::default(),
 			pins:       Default::default(),
 			file:       Decoder::new(BlockReader::new(Cursor::new(img), fs, true), config),
@@ -474,6 +486,8 @@ fn relatime_noop_read_does_not_commit_unrelated_append() {
 		let inr = InodeNum::ROOT;
 		let mut ufs = Ufs {
 			profile:    Profile::Ufs2,
+			ps5_table_fragment: None,
+			ps5_pending: Default::default(),
 			session:    Default::default(),
 			pins:       Default::default(),
 			file:       Decoder::new(BlockReader::new(Cursor::new(img), fs, true), config),
@@ -581,6 +595,8 @@ fn ordered_indirect_growth_crosses_leaf_and_root_boundaries_without_draining() {
 			};
 			let mut ufs = Ufs {
 				profile:    Profile::Ufs2,
+				ps5_table_fragment: None,
+				ps5_pending: Default::default(),
 				session:    Default::default(),
 				pins:       Default::default(),
 				file:       Decoder::new(BlockReader::new(disk, fs, true), config),
@@ -643,6 +659,8 @@ fn ordered_indirect_growth_enospc_rolls_back_unreachable_tables() {
 			d.write_at(cgo + 1032, &vec![0xff; free as usize]).unwrap();
 			let mut ufs = Ufs {
 				profile:    Profile::Ufs2,
+				ps5_table_fragment: None,
+				ps5_pending: Default::default(),
 				session:    Default::default(),
 				pins:       Default::default(),
 				file:       Decoder::new(BlockReader::new(Cursor::new(img), fs, true), config),

@@ -53,3 +53,65 @@ Run tests: `python3 test_inspect.py`.
 
 Layout reference: https://github.com/soluwalana/fuse-ufs/blob/main/rufs/src/data.rs
 and https://cgit.freebsd.org/src/tree/sys/ufs/ffs/fs.h .
+
+## Expanded acquisition
+
+PS5 differential captures enable expanded coverage by default. For standalone
+inspection pass `--expanded`. This records initialized inode blocks (including
+free inode records), reserved gaps, selected application metadata files,
+and a conventional-UFS2 candidate ownership audit. Unknown allocated extents
+and bytes after the filesystem boundary on the decrypted provider are captured
+up to 16 MiB per category; omitted ranges are explicitly listed in the coverage
+report. Use `--unknown-byte-limit -1` for unlimited acquisition, `0` for
+inventory only, or a positive byte count for a per-category cap. Use
+`--full-inode-tables` to include uninitialized inode blocks. This can be large.
+The audit does not establish exclusive ownership, verify all file contents,
+or prove absence of proprietary structures in ordinary file data or free space.
+Old snapshots remain readable; their absence of expanded records is not proof
+of deletion. Expanded records are included in compressed differential summaries.
+
+### Concurrent PS5 experiments
+
+`ps5-experiments.py capture` and `run` require an explicit `--mountpoint`
+when mounting a source for a new capture. Use distinct mount directories and
+snapshot labels for parallel captures. Prefer persistent physical device paths
+under `/dev/disk/by-id/`. Packaging, listing and reusing already-completed
+captures do not require a mountpoint.
+
+### Deduplicated experiment bundles
+
+```sh
+python3 scripts/ps5-experiments.py package SB{0..8} --dedup -o /mnt/devdrive/sony-SB.tar.zst
+python3 scripts/ps5_dedup.py unpack /mnt/devdrive/sony-SB.tar.zst -o /mnt/devdrive/sony-SB-unpacked
+```
+
+Use explicit existing labels. No mountpoint, key, or recapture is required for
+packaging. The bundle stores decoded payload bytes in a shared SHA-256-indexed
+4 KiB chunk store and compresses once. The unpacker validates payload hashes and
+restores analysis-compatible summaries, pointer evidence and experiment manifest
+(not the original local raw.bin directories). Recompressed Base64 strings may
+vary by zlib version; decoded bytes and other JSON values are preserved. A
+`.tar.gz` output works without installing zstd. Existing archive mode is unchanged.
+
+### Application metadata coverage v3
+
+Expanded captures include `app.json`, `app.json.org`, `app.xml`, `app.pbm`,
+`app.pbm.backup`, `app.crc`, `disc_info.dat` and the exact root-relative
+`/media_event_listener/stamps` file. The previous 1 MiB per-file cutoff is
+removed for these explicitly selected names only. Direct and indirect blocks
+are captured at logical file length (not slack); sparse hole ranges and
+captured byte totals are listed in the coverage manifest. Ordinary package
+payloads remain excluded. The unknown extent cap does not apply to selected
+metadata files. Existing completed snapshots are not retroactively upgraded;
+reacquire missing file contents from retained images when needed.
+
+### Application metadata coverage v4
+
+Capture all root-reachable regular files up to 1 MiB, plus known application,
+patch, PFS bitmap, and PDB metadata of any logical size. Never read files
+ending in .pkg or .pfs (case-insensitive). Directory traversal is independent
+of inode scan order; paths and hardlink names are recorded losslessly as hex
+alongside display paths. Unknown larger named files are inventoried, not read.
+The hidden inode 3 allocation table remains separately captured. Existing v3
+snapshots are not upgraded in place. Use a separate --study-dir for recaptures.
+Review metadata for private information before sharing.

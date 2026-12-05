@@ -190,8 +190,14 @@ def compare(a,b):
              for i,(p,q) in enumerate(zip(x['regions'],y['regions'])) if p!=q],
              summary_before=x['summary_words'],summary_after=y['summary_words']))
     ar,br=a['records'],b['records']
+    out['coverage_comparable'] = a['manifest'].get('coverage',{}).get('version',0) == b['manifest'].get('coverage',{}).get('version',0)
     out['added_records']=sorted(br.keys()-ar.keys())
     out['removed_records']=sorted(ar.keys()-br.keys())
+    if not out['coverage_comparable']:
+        extra = lambda row: row['kind'] in ('inode-table','reserved-padding','app-metadata','unknown-unowned','unknown-tail')
+        out['coverage_only_records'] = sorted([k for k in out['added_records'] if extra(br[k])] + [k for k in out['removed_records'] if extra(ar[k])])
+        out['added_records'] = [k for k in out['added_records'] if not extra(br[k])]
+        out['removed_records'] = [k for k in out['removed_records'] if not extra(ar[k])]
     out['changed_records']=sorted(k for k in ar.keys()&br.keys() if ar[k]['sha256']!=br[k]['sha256'] or ar[k]['volume_offset']!=br[k]['volume_offset'])
     out['changed_record_counts']=dict(collections.Counter((br[k] if k in br else ar[k])['kind'] for k in out['added_records']+out['removed_records']+out['changed_records']))
     out['sony_word_change_counts']={f'0x{i*4:02x}':sum(x['sony_words'][i]!=y['sony_words'][i] for x,y in zip(a['groups'],b['groups'])) for i in range(13)}
@@ -214,6 +220,7 @@ def main():
     c=sub.add_parser('capture',help='run ufs-inspect and capture inode 3 from an offline decrypted source')
     c.add_argument('source'); c.add_argument('-o','--output',type=Path,required=True)
     c.add_argument('--base',type=lambda n:int(n,0),default=0); c.add_argument('--firmware')
+    c.add_argument('--full-inode-tables',action='store_true'); c.add_argument('--unknown-byte-limit',type=int,default=16*1024*1024,help='raw bytes per unknown category (-1 unlimited, 0 inventory only; default 16 MiB)')
     c.add_argument('--inspector',type=Path,default=Path(__file__).resolve().parent/'ufs-inspect'/'ufs-inspect.py')
     s=sub.add_parser('summarize',help='summarize an existing snapshot plus separately dumped inode 3')
     s.add_argument('snapshot',type=Path); s.add_argument('--inode3',type=Path,required=True); s.add_argument('-o','--output',type=Path,required=True)
@@ -230,6 +237,8 @@ def main():
         require(not any(x.exists() for x in (snapshot,out,table_path)),'output already exists')
         require(args.base>=0,'negative base')
         cmd=[sys.executable,str(args.inspector),'snapshot',args.source,'-o',str(snapshot),'--base',str(args.base),'--label',args.label or snapshot.name]
+        cmd += ['--expanded','--unknown-byte-limit',str(args.unknown_byte_limit)]
+        if args.full_inode_tables: cmd += ['--full-inode-tables']
         if args.firmware: cmd += ['--firmware',args.firmware]
         subprocess.run(cmd,check=True)
         table=read_sony_table(args.source,args.base,snapshot)
